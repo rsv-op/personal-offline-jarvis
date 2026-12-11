@@ -1,0 +1,123 @@
+name: Build and sign offline JARVIS APK
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KWS_MODEL: sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
+  KWS_SHA256: f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a
+  JARVIS_VERSION_CODE: ${{ github.run_number }}
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17 and Android SDK
+        uses: android-actions/setup-android@v3
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Android 36 and native build tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
+
+      - name: Download and verify pinned KWS model
+        run: |
+          mkdir -p app/src/main/assets/kws work
+          curl -fL --retry 3 -o work/kws.tar.bz2 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/${KWS_MODEL}.tar.bz2"
+          echo "${KWS_SHA256}  work/kws.tar.bz2" | sha256sum -c -
+          tar -xjf work/kws.tar.bz2 -C work
+          for file in \
+            tokens.txt bpe.model \
+            encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx \
+            decoder-epoch-12-avg-2-chunk-16-left-64.onnx \
+            joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx; do
+            cp "work/${KWS_MODEL}/${file}" app/src/main/assets/kws/
+          done
+          test ! -e app/src/main/assets/kws/Heretic.zip
+
+      - name: Generate and verify exact BPE keyword tokens
+        run: |
+          python -m pip install --disable-pip-version-check sherpa-onnx==1.13.8 sentencepiece==0.2.0
+          sherpa-onnx-cli text2token \
+            --tokens "work/${KWS_MODEL}/tokens.txt" \
+            --tokens-type bpe \
+            --bpe-model "work/${KWS_MODEL}/bpe.model" \
+            app/src/main/assets/kws/keywords_raw.txt work/generated-keywords.txt
+          diff -u app/src/main/assets/kws/keywords.txt work/generated-keywords.txt
+          python scripts/verify_keywords.py \
+            "work/${KWS_MODEL}" \
+            app/src/main/assets/kws/keywords_raw.txt \
+            app/src/main/assets/kws/keywords.txt
+
+      - name: Unit test and assemble offline APKs
+        run: ./gradlew testDebugUnitTest assembleOfflineDebug assembleOfflineRelease --stacktrace
+
+      - name: Sign and verify release APK with apksigner
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts work/signing
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > work/signing/release.keystore
+            : "${KEYSTORE_PASSWORD:?KEYSTORE_PASSWORD is required with KEYSTORE_BASE64}"
+            KS_PASS="$KEYSTORE_PASSWORD"
+            KP_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            ALIAS="${KEY_ALIAS:-jarvis}"
+          else
+            KS_PASS="$(openssl rand -hex 24)"
+            KP_PASS="$KS_PASS"
+            ALIAS="jarvis-ci"
+            keytool -genkeypair -noprompt -keystore work/signing/release.keystore \
+              -storepass "$KS_PASS" -keypass "$KP_PASS" -alias "$ALIAS" \
+              -keyalg RSA -keysize 3072 -validity 10000 \
+              -dname "CN=JARVIS CI, OU=Offline, O=Personal, C=US"
+          fi
+          UNSIGNED="app/build/outputs/apk/offline/release/app-offline-release-unsigned.apk"
+          test -f "$UNSIGNED"
+          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED" work/signing/release-aligned.apk
+          export KS_PASS KP_PASS
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks work/signing/release.keystore --ks-key-alias "$ALIAS" \
+            --ks-pass env:KS_PASS --key-pass env:KP_PASS \
+            --out artifacts/jarvis-offline-release-signed.apk work/signing/release-aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs artifacts/jarvis-offline-release-signed.apk
+          cp app/build/outputs/apk/offline/debug/app-offline-debug.apk artifacts/jarvis-offline-debug.apk
+
+      - name: Prove offline flavor has no network permission
+        run: |
+          BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "$BUILD_TOOLS/aapt2" dump permissions artifacts/jarvis-offline-release-signed.apk | tee artifacts/permissions.txt
+          ! grep -q 'android.permission.INTERNET' artifacts/permissions.txt
+          ! grep -q 'android.permission.CAMERA' artifacts/permissions.txt
+
+      - name: Upload signed APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: personal-offline-jarvis-kws-apk
+          path: artifacts/
+          if-no-files-found: error
