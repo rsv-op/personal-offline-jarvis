@@ -1,0 +1,403 @@
+package com.example.voiceassistant.wake
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.example.voiceassistant.MainActivity
+import com.example.voiceassistant.R
+import com.example.voiceassistant.engine.EarconPlayer
+import com.example.voiceassistant.engine.EngineRegistry
+import com.example.voiceassistant.engine.EngineSettings
+import com.example.voiceassistant.engine.JarvisRuntime
+import com.example.voiceassistant.engine.KwsAssetInstaller
+import com.example.voiceassistant.engine.ListenerStateStore
+import com.example.voiceassistant.engine.SpeechInputEngine
+import com.example.voiceassistant.engine.WakeWordEngine
+import com.example.voiceassistant.stt.AudioCaptureSource
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+class WakeWordForegroundService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val lifecycleMutex = Mutex()
+    private lateinit var settings: EngineSettings
+    private lateinit var registry: EngineRegistry
+    private lateinit var audioCapture: AudioCaptureSource
+    private lateinit var assets: KwsAssetInstaller
+    private lateinit var dispatcher: WakeWordDispatcher
+    private val earcon = EarconPlayer()
+    private var wakeEngine: WakeWordEngine? = null
+    private var speechEngine: SpeechInputEngine? = null
+    private var frameJob: Job? = null
+    private var levelJob: Job? = null
+    private var errorJob: Job? = null
+    private var commandJob: Job? = null
+    @Volatile private var listening = false
+    @Volatile private var commandActive = false
+
+    override fun onCreate() {
+        super.onCreate()
+        settings = EngineSettings(this)
+        registry = EngineRegistry(this)
+        audioCapture = AudioCaptureSource(this)
+        assets = KwsAssetInstaller(this)
+        dispatcher = WakeWordDispatcher(
+            deviceAssistantHandoff = { handoffToDeviceAssistant() },
+            singleCommand = { startSingleCommand() },
+            confirmOrInterrupt = { handleUnderstand() },
+        )
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action ?: ACTION_START) {
+            ACTION_START -> {
+                showForeground("Starting offline listener…")
+                startListening()
+            }
+            ACTION_STOP -> stopListening(stopService = true)
+            ACTION_UPDATE_THRESHOLD -> {
+                val threshold = intent.getFloatExtra(EXTRA_THRESHOLD, settings.read().threshold)
+                scope.launch { lifecycleMutex.withLock { wakeEngine?.updateThreshold(threshold) } }
+            }
+            ACTION_RECONFIGURE -> scope.launch {
+                lifecycleMutex.withLock { if (listening) restartWakeEngineLocked() }
+            }
+            ACTION_UNDERSTAND -> handleUnderstand()
+            ACTION_CANCEL_PENDING -> {
+                JarvisRuntime.get(this).executionCoordinator.onConfirmationDenied()
+                ListenerStateStore.update { it.copy(pendingAction = null, lastResponse = "Pending action cancelled.") }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startListening() {
+        if (listening) return
+        listening = true
+        ListenerStateStore.update {
+            it.copy(isRunning = true, isStarting = true, status = "Loading 3.3M KWS model…", error = null)
+        }
+        scope.launch {
+            lifecycleMutex.withLock {
+                try {
+                    val bundled = assets.installBundled()
+                    val selection = settings.read()
+                    val modelDirectory = selection.activeKwsDirectory?.let(::File) ?: bundled
+                    val keywords = selection.activeKeywordsFile?.let(::File)
+                        ?: File(modelDirectory, "keywords.txt").takeIf(File::isFile)
+                        ?: assets.bundledKeywords()
+                    wakeEngine = registry.createWakeWordEngine().also {
+                        it.start(modelDirectory.absolutePath, keywords.absolutePath, selection.threshold)
+                    }
+                    observeAudio()
+                    audioCapture.start()
+                    ListenerStateStore.update {
+                        it.copy(isStarting = false, status = "Far-field listening · KWS only", error = null)
+                    }
+                    updateNotification("Listening offline · STT and LLM unloaded")
+                } catch (error: Throwable) {
+                    listening = false
+                    wakeEngine?.release()
+                    wakeEngine = null
+                    runCatching { audioCapture.stop() }
+                    ListenerStateStore.update {
+                        it.copy(
+                            isRunning = false,
+                            isStarting = false,
+                            status = "Listener could not start",
+                            error = error.message ?: error.javaClass.simpleName,
+                        )
+                    }
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+        }
+    }
+
+    private fun observeAudio() {
+        frameJob?.cancel()
+        levelJob?.cancel()
+        errorJob?.cancel()
+        // This is deliberately the only idle PCM consumer.
+        frameJob = scope.launch {
+            audioCapture.frames.collect { samples ->
+                if (!commandActive) {
+                    runCatching { wakeEngine?.processPcm(samples) }
+                        .onFailure { ListenerStateStore.setError(it.message ?: "KWS inference failed") }
+                        .getOrNull()?.let(::handleWakeEvent)
+                }
+            }
+        }
+        levelJob = scope.launch {
+            audioCapture.levelDb.collect { level ->
+                ListenerStateStore.update { it.copy(audioLevelDb = level) }
+            }
+        }
+        errorJob = scope.launch {
+            audioCapture.errors.collect { error ->
+                ListenerStateStore.setError(error.message ?: "Microphone capture failed")
+            }
+        }
+    }
+
+    private fun handleWakeEvent(event: com.example.voiceassistant.engine.WakeEvent) {
+        ListenerStateStore.update {
+            it.copy(lastTrigger = event.trigger, lastTriggerAtMs = event.detectedAtMs, error = null)
+        }
+        scope.launch { dispatcher.dispatch(event) }
+    }
+
+    private suspend fun handoffToDeviceAssistant() {
+        if (!listening) return
+        ListenerStateStore.update { it.copy(status = "Device assistant handoff · mic paused 4.0 s") }
+        try {
+            // Release our AudioRecord before the assistant attempts to open its own microphone.
+            audioCapture.pauseCaptureForAssistantHandoff(4_000L)
+            startActivity(Intent(Intent.ACTION_VOICE_ASSIST).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            updateNotification("Device assistant active · listener resumes in 4 seconds")
+            scope.launch {
+                delay(4_000L)
+                if (listening && !commandActive) {
+                    ListenerStateStore.update { it.copy(status = "Far-field listening · KWS only") }
+                    updateNotification("Listening offline · STT and LLM unloaded")
+                }
+            }
+        } catch (_: ActivityNotFoundException) {
+            try {
+                startActivity(Intent(Intent.ACTION_ASSIST).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (error: ActivityNotFoundException) {
+                ListenerStateStore.setError("No Device AI Assistant is installed: ${error.message}")
+            }
+        } catch (error: Exception) {
+            ListenerStateStore.setError(error.message ?: "Assistant handoff failed")
+        }
+    }
+
+    private fun startSingleCommand() {
+        if (!listening || commandActive) return
+        commandActive = true
+        commandJob = scope.launch {
+            ListenerStateStore.update {
+                it.copy(isCommandActive = true, status = "JARVIS · capture one 5 s command", error = null)
+            }
+            runCatching { audioCapture.stop() }
+            earcon.playWakeAcknowledgement()
+            delay(170L)
+            var transcript: String? = null
+            try {
+                val input = registry.createSpeechInputEngine()
+                speechEngine = input
+                try {
+                    transcript = input.captureSingleCommand(5_000L)
+                } finally {
+                    // No recognizer remains resident while a response/model is running or when idle.
+                    input.release()
+                    speechEngine = null
+                }
+                ListenerStateStore.update {
+                    it.copy(lastTranscript = transcript ?: "No speech detected")
+                }
+                if (transcript.isNullOrBlank()) {
+                    ListenerStateStore.update { it.copy(lastResponse = "No command heard. Try again.") }
+                } else {
+                    ListenerStateStore.update { it.copy(status = "Routing command locally…") }
+                    val result = registry.responseEngine().respond(transcript!!, this@WakeWordForegroundService)
+                    val coordinator = JarvisRuntime.get(this@WakeWordForegroundService).executionCoordinator
+                    ListenerStateStore.update {
+                        it.copy(
+                            lastResponse = result.text,
+                            pendingAction = if (result.requiresConfirmation) coordinator.pendingDescription else null,
+                            error = if (result.error) result.text else null,
+                        )
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ListenerStateStore.update {
+                    it.copy(lastResponse = error.message ?: "Command failed", error = error.message)
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    speechEngine?.release()
+                    speechEngine = null
+                    earcon.stop()
+                    commandActive = false
+                    if (listening) {
+                        runCatching { audioCapture.start() }
+                        ListenerStateStore.update {
+                            it.copy(isCommandActive = false, status = "Far-field listening · KWS only")
+                        }
+                    } else {
+                        ListenerStateStore.update { it.copy(isCommandActive = false) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleUnderstand() {
+        val coordinator = JarvisRuntime.get(this).executionCoordinator
+        if (coordinator.hasPendingIntent) {
+            coordinator.onConfirmationReceived()
+            ListenerStateStore.update {
+                it.copy(pendingAction = null, status = "UNDERSTAND · action confirmed", lastResponse = "Confirmed. Executing…")
+            }
+        } else {
+            speechEngine?.release()
+            speechEngine = null
+            commandJob?.cancel()
+            earcon.stop()
+            coordinator.stopActivePlayback()
+            ListenerStateStore.update {
+                it.copy(
+                    isCommandActive = false,
+                    status = if (listening) "Far-field listening · KWS only" else "Listener stopped",
+                    lastResponse = "Playback and command listening stopped.",
+                )
+            }
+        }
+    }
+
+    private suspend fun restartWakeEngineLocked() {
+        try {
+            val bundled = assets.installBundled()
+            val selection = settings.read()
+            val directory = selection.activeKwsDirectory?.let(::File) ?: bundled
+            val keywords = selection.activeKeywordsFile?.let(::File)
+                ?: File(directory, "keywords.txt").takeIf(File::isFile)
+                ?: assets.bundledKeywords()
+            wakeEngine?.release()
+            wakeEngine = registry.createWakeWordEngine().also {
+                it.start(directory.absolutePath, keywords.absolutePath, selection.threshold)
+            }
+            ListenerStateStore.update { it.copy(status = "Engine reconfigured · KWS only", error = null) }
+        } catch (error: Exception) {
+            ListenerStateStore.setError(error.message ?: "Could not activate KWS model")
+        }
+    }
+
+    private fun stopListening(stopService: Boolean) {
+        listening = false
+        scope.launch {
+            lifecycleMutex.withLock {
+                frameJob?.cancel()
+                levelJob?.cancel()
+                errorJob?.cancel()
+                commandJob?.cancel()
+                speechEngine?.release()
+                speechEngine = null
+                commandActive = false
+                wakeEngine?.release()
+                wakeEngine = null
+                runCatching { audioCapture.stop() }
+                earcon.stop()
+                ListenerStateStore.update {
+                    it.copy(
+                        isRunning = false,
+                        isStarting = false,
+                        isCommandActive = false,
+                        status = "Listener stopped",
+                        audioLevelDb = -60f,
+                    )
+                }
+            }
+            if (stopService) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Offline wake-word listener",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply { description = "Microphone status while on-device keyword spotting is active" }
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+    }
+
+    private fun notification(text: String): Notification {
+        val open = PendingIntent.getActivity(
+            this, 1, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stop = PendingIntent.getService(
+            this, 2, Intent(this, WakeWordForegroundService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("JARVIS · offline KWS")
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setSilent(true)
+            .addAction(0, "Stop", stop)
+            .build()
+    }
+
+    private fun showForeground(text: String) {
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification(text),
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0,
+        )
+    }
+
+    private fun updateNotification(text: String) {
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(text))
+    }
+
+    override fun onDestroy() {
+        listening = false
+        wakeEngine?.release()
+        speechEngine?.release()
+        earcon.stop()
+        audioCapture.close()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        const val ACTION_START = "com.example.voiceassistant.wake.START"
+        const val ACTION_STOP = "com.example.voiceassistant.wake.STOP"
+        const val ACTION_UPDATE_THRESHOLD = "com.example.voiceassistant.wake.THRESHOLD"
+        const val ACTION_RECONFIGURE = "com.example.voiceassistant.wake.RECONFIGURE"
+        const val ACTION_UNDERSTAND = "com.example.voiceassistant.wake.UNDERSTAND"
+        const val ACTION_CANCEL_PENDING = "com.example.voiceassistant.wake.CANCEL_PENDING"
+        const val EXTRA_THRESHOLD = "keywordsThreshold"
+        private const val CHANNEL_ID = "offline_kws_listener"
+        private const val NOTIFICATION_ID = 1945
+    }
+}
