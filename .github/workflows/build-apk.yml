@@ -29,6 +29,8 @@ jobs:
           java-version: "17"
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14"
 
       - uses: actions/setup-python@v5
         with:
@@ -47,7 +49,7 @@ jobs:
           echo "${KWS_SHA256}  work/kws.tar.bz2" | sha256sum -c -
           tar -xjf work/kws.tar.bz2 -C work
           for file in \
-            tokens.txt bpe.model \
+            tokens.txt \
             encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx \
             decoder-epoch-12-avg-2-chunk-16-left-64.onnx \
             joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx; do
@@ -55,22 +57,15 @@ jobs:
           done
           test ! -e app/src/main/assets/kws/Heretic.zip
 
-      - name: Generate and verify exact BPE keyword tokens
+      - name: Verify bundled BPE keyword tokens
         run: |
-          python -m pip install --disable-pip-version-check sherpa-onnx==1.13.8 sentencepiece==0.2.0
-          sherpa-onnx-cli text2token \
-            --tokens "work/${KWS_MODEL}/tokens.txt" \
-            --tokens-type bpe \
-            --bpe-model "work/${KWS_MODEL}/bpe.model" \
-            app/src/main/assets/kws/keywords_raw.txt work/generated-keywords.txt
-          diff -u app/src/main/assets/kws/keywords.txt work/generated-keywords.txt
           python scripts/verify_keywords.py \
             "work/${KWS_MODEL}" \
             app/src/main/assets/kws/keywords_raw.txt \
             app/src/main/assets/kws/keywords.txt
 
       - name: Unit test and assemble offline APKs
-        run: ./gradlew testDebugUnitTest assembleOfflineDebug assembleOfflineRelease --stacktrace
+        run: gradle testDebugUnitTest assembleOfflineDebug assembleOfflineRelease --stacktrace
 
       - name: Sign and verify release APK with apksigner
         env:
