@@ -1,3 +1,4 @@
+import org.gradle.api.Task
 import org.gradle.api.tasks.TaskProvider
 import java.net.URL
 
@@ -96,7 +97,7 @@ kotlin {
 val sherpaRoot = layout.buildDirectory.dir("sherpa-jni")
 val sherpaJniRoot = layout.buildDirectory.dir("sherpa-jni/extracted")
 val sherpaAar = layout.buildDirectory.file("sherpa-jni/sherpa-onnx-1.13.8.aar")
-val extractSherpaJniLibs: TaskProvider = tasks.register("extractSherpaJniLibs") {
+val extractSherpaJniLibs: TaskProvider<Task> = tasks.register("extractSherpaJniLibs") {
     group = "build"
     outputs.dir(sherpaJniRoot)
     outputs.upToDateWhen { false }
@@ -130,7 +131,7 @@ tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(extractSherpa
 val llamaCppTag = "b12189"
 val llamaCppRoot = layout.buildDirectory.dir("llama-cpp")
 val llamaCppSourceDir = llamaCppRoot.map { it.dir("llama.cpp-$llamaCppTag") }
-val fetchLlamaCpp: TaskProvider = tasks.register("fetchLlamaCpp") {
+val fetchLlamaCpp: TaskProvider<Task> = tasks.register("fetchLlamaCpp") {
     group = "build"
     outputs.dir(llamaCppSourceDir)
     doLast {
