@@ -5,12 +5,16 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.voiceassistant.MainActivity
@@ -73,8 +77,24 @@ class WakeWordForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action ?: ACTION_START) {
             ACTION_START -> {
-                showForeground("Starting offline listener…")
-                startListening()
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    val failure = SecurityException(
+                        "RECORD_AUDIO permission must be granted before starting the microphone foreground service"
+                    )
+                    reportStartFailure(failure)
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                try {
+                    showForeground("Starting offline listener…")
+                    startListening()
+                } catch (t: Throwable) {
+                    reportStartFailure(t)
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
             }
             ACTION_STOP -> stopListening(stopService = true)
             ACTION_UPDATE_THRESHOLD -> {
@@ -123,18 +143,19 @@ class WakeWordForegroundService : Service() {
                     wakeEngine?.release()
                     wakeEngine = null
                     runCatching { audioCapture.stop() }
-                    ListenerStateStore.update {
-                        it.copy(
-                            isRunning = false,
-                            isStarting = false,
-                            status = "Listener could not start",
-                            error = error.message ?: error.javaClass.simpleName,
-                        )
-                    }
+                    reportStartFailure(error)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
             }
+        }
+    }
+
+    private fun reportStartFailure(t: Throwable) {
+        Log.e("WakeWordService", "Failed to start listener", t)
+        val message = "Listener could not start: ${t.javaClass.simpleName}: ${t.message}"
+        ListenerStateStore.update {
+            it.copy(isRunning = false, isStarting = false, status = message, error = message)
         }
     }
 

@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -181,22 +182,55 @@ class MainActivity : ComponentActivity() {
             sendServiceAction(WakeWordForegroundService.ACTION_STOP)
             return
         }
-        val permissions = buildList {
-            add(Manifest.permission.RECORD_AUDIO)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
+
+        // RECORD_AUDIO must be granted before the microphone foreground service is started.
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            val permissions = buildList {
+                add(Manifest.permission.RECORD_AUDIO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+                ) {
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            permissionLauncher.launch(permissions.toTypedArray())
+            return
         }
-        val missing = permissions.filterNot(::hasPermission)
-        if (missing.isEmpty()) startListenerService() else permissionLauncher.launch(missing.toTypedArray())
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+            return
+        }
+        startListenerService()
     }
 
     private fun hasPermission(permission: String): Boolean =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
     private fun startListenerService() {
-        ContextCompat.startForegroundService(
-            this,
-            Intent(this, WakeWordForegroundService::class.java).setAction(WakeWordForegroundService.ACTION_START),
-        )
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notice.value = "Microphone permission is required for fully offline wake-word spotting."
+            return
+        }
+        try {
+            ContextCompat.startForegroundService(
+                this,
+                Intent(this, WakeWordForegroundService::class.java).setAction(WakeWordForegroundService.ACTION_START),
+            )
+        } catch (t: Throwable) {
+            Log.e("WakeWordService", "Failed to start listener", t)
+            val message = "Listener could not start: ${t.javaClass.simpleName}: ${t.message}"
+            ListenerStateStore.update {
+                it.copy(isRunning = false, isStarting = false, status = message, error = message)
+            }
+            notice.value = message
+        }
     }
 
     private fun sendServiceAction(action: String, configure: Intent.() -> Unit = {}) {

@@ -97,19 +97,9 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
             SAMPLE_RATE_HZ, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
         check(minimumBufferBytes > 0) { "This device does not support 16 kHz microphone capture" }
-        val audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(minimumBufferBytes, FRAME_SIZE * Short.SIZE_BYTES * 2 * 20),
-        )
-        if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-            audioRecord.release()
-            error("Could not initialize microphone capture")
-        }
+        val bufferBytes = maxOf(minimumBufferBytes, FRAME_SIZE * Short.SIZE_BYTES * 2 * 20)
+        val audioRecord = createStartedAudioRecord(bufferBytes)
         try {
-            audioRecord.startRecording()
             recorder = audioRecord
             captureJob = scope.launch {
                 val frame = ShortArray(FRAME_SIZE)
@@ -147,6 +137,55 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
             throw error
         }
     }
+
+    private fun createStartedAudioRecord(bufferBytes: Int): AudioRecord {
+        var voiceRecognitionFailure: Exception? = null
+        var voiceRecognitionRecord: AudioRecord? = null
+        try {
+            val candidate = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufferBytes)
+            voiceRecognitionRecord = candidate
+            check(candidate.state == AudioRecord.STATE_INITIALIZED) {
+                "VOICE_RECOGNITION AudioRecord did not initialize"
+            }
+            candidate.startRecording()
+            check(candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                "VOICE_RECOGNITION AudioRecord did not enter recording state"
+            }
+            return candidate
+        } catch (error: Exception) {
+            voiceRecognitionFailure = error
+            voiceRecognitionRecord?.release()
+        }
+
+        val microphoneRecord = try {
+            createAudioRecord(MediaRecorder.AudioSource.MIC, bufferBytes)
+        } catch (error: Exception) {
+            voiceRecognitionFailure?.let(error::addSuppressed)
+            throw error
+        }
+        try {
+            check(microphoneRecord.state == AudioRecord.STATE_INITIALIZED) {
+                "MIC AudioRecord did not initialize"
+            }
+            microphoneRecord.startRecording()
+            check(microphoneRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                "MIC AudioRecord did not enter recording state"
+            }
+            return microphoneRecord
+        } catch (error: Exception) {
+            microphoneRecord.release()
+            voiceRecognitionFailure?.let(error::addSuppressed)
+            throw error
+        }
+    }
+
+    private fun createAudioRecord(audioSource: Int, bufferBytes: Int) = AudioRecord(
+        audioSource,
+        SAMPLE_RATE_HZ,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+        bufferBytes,
+    )
 
     private suspend fun stopRecorderLocked() {
         val activeJob = captureJob

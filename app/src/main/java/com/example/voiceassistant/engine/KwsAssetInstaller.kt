@@ -9,8 +9,23 @@ class KwsAssetInstaller(private val context: Context) {
     private val destination = File(context.filesDir, "models/kws-bundled")
 
     fun installBundled(): File {
-        destination.mkdirs()
+        check(destination.isDirectory || destination.mkdirs()) {
+            "Could not create bundled KWS directory: ${destination.absolutePath}"
+        }
         copyAssetDirectory("kws", destination)
+        val requiredFiles = listOf(
+            "tokens.txt",
+            "keywords.txt",
+            "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+            "decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+            "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+        )
+        requiredFiles.forEach { name ->
+            val file = File(destination, name)
+            check(file.isFile && file.length() > 0L) {
+                "Bundled KWS asset is missing or empty: ${file.absolutePath}"
+            }
+        }
         return destination
     }
 
