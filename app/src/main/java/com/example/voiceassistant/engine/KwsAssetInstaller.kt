@@ -38,27 +38,42 @@ class KwsAssetInstaller(private val context: Context) {
             if (!isRequiredAsset(fileName)) return
             val target = File(targetDirectory, fileName)
             context.assets.open(assetPath).use { input ->
-                val digest = MessageDigest.getInstance("SHA-256")
                 val bytes = input.readBytes()
-                val hash = digest.digest(bytes).joinToString("") { "%02x".format(it) }
-                val marker = File(targetDirectory, ".$fileName.sha256")
-                if (!target.exists() || marker.readTextOrNull() != hash) {
-                    val temporary = File(targetDirectory, ".$fileName.tmp")
-                    temporary.writeBytes(bytes)
-                    if (!temporary.renameTo(target)) {
-                        temporary.copyTo(target, overwrite = true)
-                        temporary.delete()
-                    }
+                val hash = MessageDigest.getInstance("SHA-256")
+                    .digest(bytes).joinToString("") { "%02x".format(it) }
+                val marker = File(target.parentFile, ".${target.name}.sha256")
+                if (!target.isFile || marker.readTextOrNull() != hash) {
+                    writeAtomically(target, bytes)
+                    marker.parentFile?.mkdirs()
                     marker.writeText(hash)
                 }
             }
             return
         }
-        targetDirectory.mkdirs()
+        check(targetDirectory.isDirectory || targetDirectory.mkdirs()) {
+            "Could not create bundled KWS directory: ${targetDirectory.absolutePath}"
+        }
         children.forEach { child ->
             if (child != "test_wavs" && child != "keywords_raw.txt") {
                 copyAssetDirectory("$assetPath/$child", File(targetDirectory, child))
             }
+        }
+    }
+
+    private fun writeAtomically(destFile: File, bytes: ByteArray) {
+        val parentDir = requireNotNull(destFile.parentFile) { "Missing parent directory for ${destFile.path}" }
+        parentDir.mkdirs()
+        if (destFile.isDirectory) destFile.deleteRecursively()
+        val tmpFile = File(parentDir, ".${destFile.name}.tmp")
+        tmpFile.delete()
+        tmpFile.outputStream().use { output ->
+            output.write(bytes)
+            output.flush()
+        }
+        if (destFile.exists()) destFile.deleteRecursively()
+        if (!tmpFile.renameTo(destFile)) {
+            tmpFile.copyTo(destFile, overwrite = true)
+            tmpFile.delete()
         }
     }
 
