@@ -330,7 +330,10 @@ private fun JarvisApp(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            TabRow(containerColor = MaterialTheme.colorScheme.background) {
+            TabRow(
+                selectedTabIndex = pager.currentPage,
+                containerColor = MaterialTheme.colorScheme.background,
+            ) {
                 listOf("Voice", "Models & Folder").forEachIndexed { index, title ->
                     Tab(
                         selected = pager.currentPage == index,

@@ -78,7 +78,8 @@ class WakeWordForegroundService : Service() {
             }
             ACTION_STOP -> stopListening(stopService = true)
             ACTION_UPDATE_THRESHOLD -> {
-                val threshold = intent.getFloatExtra(EXTRA_THRESHOLD, settings.read().threshold)
+                val threshold = intent?.getFloatExtra(EXTRA_THRESHOLD, settings.read().threshold)
+                    ?: settings.read().threshold
                 scope.launch { lifecycleMutex.withLock { wakeEngine?.updateThreshold(threshold) } }
             }
             ACTION_RECONFIGURE -> scope.launch {
@@ -176,7 +177,7 @@ class WakeWordForegroundService : Service() {
         try {
             // Release our AudioRecord before the assistant attempts to open its own microphone.
             audioCapture.pauseCaptureForAssistantHandoff(4_000L)
-            startActivity(Intent(Intent.ACTION_VOICE_ASSIST).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            startActivity(Intent("android.intent.action.VOICE_ASSIST").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             updateNotification("Device assistant active · listener resumes in 4 seconds")
             scope.launch {
                 delay(4_000L)
