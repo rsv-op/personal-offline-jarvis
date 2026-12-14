@@ -1,0 +1,7 @@
+# Model weights are fetched and checksum-verified by .github/workflows/build-apk.yml.
+*.onnx
+bpe.model
+tokens.txt
+!keywords.txt
+!keywords_raw.txt
+!.gitignore

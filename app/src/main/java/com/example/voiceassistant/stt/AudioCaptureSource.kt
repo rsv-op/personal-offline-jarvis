@@ -16,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,49 +29,62 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
-/** Captures 16 kHz mono PCM audio and streams short frames to the offline recognizer. */
-class AudioCaptureSource @Inject constructor(
-    @ApplicationContext private val context: Context
-) {
+/** Repository capture source: 16 kHz mono PCM in 100 ms frames with far-field hardware gain. */
+class AudioCaptureSource @Inject constructor(@ApplicationContext private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _frames = MutableSharedFlow<ShortArray>(extraBufferCapacity = 4)
     val frames: SharedFlow<ShortArray> = _frames.asSharedFlow()
-
     private val _errors = MutableSharedFlow<Throwable>(extraBufferCapacity = 1)
     val errors: SharedFlow<Throwable> = _errors.asSharedFlow()
-
-    /**
-     * Most-recent 100 ms frame's level, in dBFS (-60..0). The diagnose screen reads this
-     * to draw the live meter. -60 means "effectively silent"; 0 means "clipping".
-     */
     private val _levelDb = MutableStateFlow(-60f)
     val levelDb: StateFlow<Float> = _levelDb.asStateFlow()
 
-    /**
-     * Live capture stats: frames delivered, frames that returned 0 bytes, read errors,
-     * the last read latency. The diagnose screen shows these so a user can see if audio
-     * is being dropped (low framesDelivered, high framesReadZero).
-     */
     val stats = AudioDiagnostics.CaptureStats()
-
-    /**
-     * The 10 s rolling audio buffer. Kept in-memory because 10 s × 16 kHz × 2 bytes is
-     * 320 KB — small enough that streaming to a temp file would cost more than it saves.
-     * Cleared on every start().
-     */
     val rollingBuffer = AudioDiagnostics.RollingAudioBuffer(capacitySamples = 160_000)
-
     private val lifecycleMutex = Mutex()
     @Volatile private var recorder: AudioRecord? = null
+    @Volatile private var captureRequested = false
     private var captureJob: Job? = null
+    private var handoffJob: Job? = null
 
     suspend fun start() = lifecycleMutex.withLock {
-        if (captureJob?.isActive == true) return@withLock
+        captureRequested = true
+        if (captureJob?.isActive == true || handoffJob?.isActive == true) return@withLock
+        startRecorderLocked()
+    }
+
+    suspend fun stop() = lifecycleMutex.withLock {
+        captureRequested = false
+        handoffJob?.cancel()
+        handoffJob = null
+        stopRecorderLocked()
+        _levelDb.value = -60f
+    }
+
+    /**
+     * Stops and releases AudioRecord so Gemini/Device AI can open the microphone, then restores
+     * only this KWS capture after [durationMs]. No STT or assistant audio enters the KWS stream.
+     */
+    suspend fun pauseCaptureForAssistantHandoff(durationMs: Long = 4_000L) {
+        require(durationMs > 0) { "Handoff duration must be positive" }
+        lifecycleMutex.withLock {
+            handoffJob?.cancel()
+            stopRecorderLocked()
+            handoffJob = scope.launch {
+                delay(durationMs)
+                lifecycleMutex.withLock {
+                    if (captureRequested && isActive) {
+                        runCatching { startRecorderLocked() }.onFailure { _errors.emit(it) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startRecorderLocked() {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
-        ) {
-            throw SecurityException("Microphone permission is required for offline speech recognition")
-        }
+        ) throw SecurityException("Microphone permission is required for offline wake-word listening")
 
         rollingBuffer.clear()
         stats.framesDelivered = 0
@@ -79,45 +93,21 @@ class AudioCaptureSource @Inject constructor(
         stats.lastReadLatencyMicros = 0
         stats.totalReadLatencyMicros = 0
         _levelDb.value = -60f
-
         val minimumBufferBytes = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
+            SAMPLE_RATE_HZ, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
         check(minimumBufferBytes > 0) { "This device does not support 16 kHz microphone capture" }
-
         val audioRecord = AudioRecord(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-            // The OS-level buffer must be substantially larger than one
-            // [FRAME_SIZE]. With a 100 ms frame, the previous sizing
-            // (max(min, 2 * FRAME_SIZE) ≈ 6.4 KB / 200 ms) left zero
-            // slack: every READ_BLOCKING call returned in roughly the
-            // time it took to fill one frame, plus 30 ms of kernel /
-            // driver scheduling latency, so the capture path ran at the
-            // edge of its audio clock and any blip (GC, IO contention,
-            // a phone call) doubled the read latency. The user's own
-            // diagnosis showed 94 ms/frame for a 100 ms frame on this
-            // device.
-            //
-            // 20× FRAME_SIZE = 64 KB = 2 s of audio. That gives the
-            // driver enough room to keep the buffer primed so each
-            // [AudioRecord.read] returns in a few ms with a fresh frame,
-            // and the rolling buffer underneath is no longer at risk of
-            // fragmenting the audio that Vosk sees.
-            maxOf(
-                minimumBufferBytes,
-                FRAME_SIZE * Short.SIZE_BYTES * 2 * 20
-            )
+            maxOf(minimumBufferBytes, FRAME_SIZE * Short.SIZE_BYTES * 2 * 20),
         )
         if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
             audioRecord.release()
             error("Could not initialize microphone capture")
         }
-
         try {
             audioRecord.startRecording()
             recorder = audioRecord
@@ -127,21 +117,18 @@ class AudioCaptureSource @Inject constructor(
                     while (isActive) {
                         val readStartNanos = System.nanoTime()
                         val count = audioRecord.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
-                        val readLatencyMicros = (System.nanoTime() - readStartNanos) / 1_000L
-                        stats.lastReadLatencyMicros = readLatencyMicros
+                        val latency = (System.nanoTime() - readStartNanos) / 1_000L
+                        stats.lastReadLatencyMicros = latency
                         if (count > 0) {
                             val copy = frame.copyOf(count)
                             stats.framesDelivered++
-                            stats.totalReadLatencyMicros += readLatencyMicros
+                            stats.totalReadLatencyMicros += latency
                             rollingBuffer.append(copy)
                             _levelDb.value = AudioDiagnostics.levelOf(copy).peakDb
                             _frames.emit(copy)
                         } else if (count == 0) {
                             stats.framesReadZero++
-                            continue
-                        } else if (count == AudioRecord.ERROR_INVALID_OPERATION ||
-                            count == AudioRecord.ERROR_BAD_VALUE
-                        ) {
+                        } else if (count == AudioRecord.ERROR_INVALID_OPERATION || count == AudioRecord.ERROR_BAD_VALUE) {
                             stats.readErrors++
                             break
                         } else {
@@ -149,7 +136,7 @@ class AudioCaptureSource @Inject constructor(
                         }
                     }
                 } catch (_: CancellationException) {
-                    // Expected when listening is stopped.
+                    // Expected during stop and assistant handoff.
                 } catch (error: Throwable) {
                     _errors.emit(error)
                 }
@@ -161,58 +148,44 @@ class AudioCaptureSource @Inject constructor(
         }
     }
 
-    suspend fun stop() = lifecycleMutex.withLock {
+    private suspend fun stopRecorderLocked() {
         val activeJob = captureJob
         val activeRecorder = recorder
         captureJob = null
         recorder = null
         activeJob?.cancel()
-        try {
-            if (activeRecorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                activeRecorder.stop()
-            }
-        } catch (_: IllegalStateException) {
-            // The recorder can already be stopped after an audio-device error.
+        runCatching {
+            if (activeRecorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) activeRecorder.stop()
         }
         activeJob?.cancelAndJoin()
         activeRecorder?.release()
     }
 
     fun close() {
+        captureRequested = false
+        handoffJob?.cancel()
         captureJob?.cancel()
-        recorder?.let { activeRecorder ->
-            runCatching { activeRecorder.stop() }
-            activeRecorder.release()
+        recorder?.let { active ->
+            runCatching { active.stop() }
+            active.release()
         }
         recorder = null
         captureJob = null
         scope.cancel()
     }
 
-    /**
-     * Writes the current contents of the rolling buffer to [destination] as a 16-bit
-     * mono PCM WAV at the capture sample rate. Returns `true` on success. The diagnose
-     * screen uses this to save the last 10 s of audio to `Download/` for offline
-     * playback; the file is well-formed and `MediaPlayer` plays it back directly.
-     */
     fun saveRollingBuffer(destination: File): Boolean {
         val parent = destination.parentFile
         if (parent != null && !parent.exists() && !parent.mkdirs()) return false
         val samples = rollingBuffer.snapshot()
         if (samples.isEmpty()) return false
-        return try {
+        return runCatching {
             AudioDiagnostics.WavWriter.write(destination, SAMPLE_RATE_HZ, samples)
-            true
-        } catch (_: Exception) {
-            false
-        }
+        }.isSuccess
     }
 
     companion object {
-        /** Sample rate the capture loop runs at; also the rate Vosk is configured for. */
         const val SAMPLE_RATE_HZ = 16_000
-
-        /** 100 ms at [SAMPLE_RATE_HZ]. */
         private const val FRAME_SIZE = 1_600
     }
 }
