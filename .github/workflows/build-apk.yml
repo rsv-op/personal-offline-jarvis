@@ -25,8 +25,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Pre-Installed Android SDK & Licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          test -d "$SDK_DIR" || { echo "Android SDK directory not found: $SDK_DIR" >&2; exit 1; }
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER" || { echo "sdkmanager not found: $SDKMANAGER" >&2; exit 1; }
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -38,8 +49,8 @@ jobs:
 
       - name: Install Android 36 and native build tools
         run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platform-tools" "platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
 
       - name: Download and verify pinned KWS model
         run: |
@@ -94,13 +105,16 @@ jobs:
           UNSIGNED="app/build/outputs/apk/offline/release/app-offline-release-unsigned.apk"
           test -f "$UNSIGNED"
           BUILD_TOOLS="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          test -n "$BUILD_TOOLS" && test -x "$BUILD_TOOLS/zipalign"
+          test -n "$APKSIGNER" && test -x "$APKSIGNER"
           "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED" work/signing/release-aligned.apk
           export KS_PASS KP_PASS
-          "$BUILD_TOOLS/apksigner" sign \
+          "$APKSIGNER" sign \
             --ks work/signing/release.keystore --ks-key-alias "$ALIAS" \
             --ks-pass env:KS_PASS --key-pass env:KP_PASS \
             --out artifacts/jarvis-offline-release-signed.apk work/signing/release-aligned.apk
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs artifacts/jarvis-offline-release-signed.apk
+          "$APKSIGNER" verify --verbose --print-certs artifacts/jarvis-offline-release-signed.apk
           cp app/build/outputs/apk/offline/debug/app-offline-debug.apk artifacts/jarvis-offline-debug.apk
 
       - name: Prove offline flavor has no network permission
