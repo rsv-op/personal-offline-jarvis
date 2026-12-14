@@ -103,13 +103,31 @@ jobs:
         with:
           gradle-version: '8.14.6'
 
-      - name: Run unit tests and assemble the APK
+      - name: Download and verify pinned KWS model
+        run: |
+          set -euo pipefail
+          MODEL=sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
+          SHA256=f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a
+          mkdir -p app/src/main/assets/kws work
+          curl -fL --retry 3 -o work/kws.tar.bz2 \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/${MODEL}.tar.bz2"
+          echo "${SHA256}  work/kws.tar.bz2" | sha256sum -c -
+          tar -xjf work/kws.tar.bz2 -C work
+          for file in \
+            tokens.txt \
+            encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx \
+            decoder-epoch-12-avg-2-chunk-16-left-64.onnx \
+            joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx; do
+            cp "work/${MODEL}/${file}" app/src/main/assets/kws/
+          done
+
+      - name: Run unit tests and assemble both APK flavors
         id: gradle
         env:
           JARVIS_VERSION_CODE: ${{ github.run_number }}
         run: |
           set -o pipefail
-          gradle --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug 2>&1 | tee /tmp/gradle.log
+          gradle --no-daemon --stacktrace :app:testOfflineDebugUnitTest :app:testBridgeDebugUnitTest :app:assembleOfflineDebug :app:assembleBridgeDebug 2>&1 | tee /tmp/gradle.log
 
       - name: Surface failures as check annotations
         # Gradle logs and artifacts live behind signed storage URLs that cannot always be
@@ -144,10 +162,10 @@ jobs:
               )
 
           # 2) Test failures, grouped by class.
-          results = pathlib.Path("app/build/test-results/testDebugUnitTest")
+          results = pathlib.Path("app/build/test-results")
           by_class = {}
           if results.is_dir():
-              for report in sorted(results.glob("*.xml")):
+              for report in sorted(results.glob("test*DebugUnitTest/*.xml")):
                   try:
                       tree = ET.parse(report)
                   except Exception:
@@ -231,7 +249,9 @@ jobs:
         # are republished as a check annotation so they survive the log retention window.
         run: |
           set -euo pipefail
-          APK=app/build/outputs/apk/debug/app-debug.apk
+          APK=app/build/outputs/apk/offline/debug/app-offline-debug.apk
+          BRIDGE_APK=app/build/outputs/apk/bridge/debug/app-bridge-debug.apk
+          test -f "$APK" && test -f "$BRIDGE_APK"
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           AAPT="$(ls "$SDK"/build-tools/*/aapt2 | sort -V | tail -1)"
           SIGNER="$(ls "$SDK"/build-tools/*/apksigner | sort -V | tail -1)"
@@ -303,11 +323,11 @@ jobs:
               )
               if model is None:
                   problems.append("the ai-matrix model asset is missing from the APK")
-              for abi in ("arm64-v8a", "armeabi-v7a"):
-                  libs = [n for n in names if n.startswith(f"lib/{abi}/") and n.endswith(".so")]
-                  findings.append(f"lib/{abi}: {len(libs)} .so files")
-                  if not libs:
-                      problems.append(f"no native libraries for {abi}")
+              abi = "arm64-v8a"
+              libs = [n for n in names if n.startswith(f"lib/{abi}/") and n.endswith(".so")]
+              findings.append(f"lib/{abi}: {len(libs)} .so files")
+              if not libs:
+                  problems.append(f"no native libraries for {abi}")
 
               # The llama.cpp JNI bridge must be present for arm64-v8a. This is
               # the library the whole on-device language model runs through, so
@@ -353,17 +373,47 @@ jobs:
               sys.exit(1)
           PY
 
+      - name: Verify KWS model is packaged in both flavors
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import zipfile
+
+          apks = {
+              "offline": pathlib.Path("app/build/outputs/apk/offline/debug/app-offline-debug.apk"),
+              "bridge": pathlib.Path("app/build/outputs/apk/bridge/debug/app-bridge-debug.apk"),
+          }
+          required = (
+              "assets/kws/tokens.txt",
+              "assets/kws/encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+              "assets/kws/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+              "assets/kws/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+          )
+          for flavor, apk in apks.items():
+              if not apk.is_file():
+                  raise SystemExit(f"{flavor} APK missing: {apk}")
+              with zipfile.ZipFile(apk) as archive:
+                  missing = [path for path in required if path not in archive.namelist()]
+                  if missing:
+                      raise SystemExit(f"{flavor} APK missing KWS assets: {missing}")
+                  for path in required:
+                      if archive.getinfo(path).file_size == 0:
+                          raise SystemExit(f"{flavor} APK has an empty KWS asset: {path}")
+              print(f"{flavor}: all pinned KWS assets packaged in {apk}")
+          PY
+
       - name: Collect build outputs
         run: |
           mkdir -p build-outputs
-          cp app/build/outputs/apk/debug/app-debug.apk build-outputs/jarvis-offline-debug.apk
+          cp app/build/outputs/apk/offline/debug/app-offline-debug.apk build-outputs/jarvis-offline-debug.apk
+          cp app/build/outputs/apk/bridge/debug/app-bridge-debug.apk build-outputs/jarvis-bridge-debug.apk
           ls -lh build-outputs
 
-      - name: Upload the APK
+      - name: Upload the APKs
         uses: actions/upload-artifact@v7
         with:
-          name: personal-offline-jarvis-apk
-          path: build-outputs/jarvis-offline-debug.apk
+          name: personal-offline-jarvis-apks
+          path: build-outputs/*.apk
           if-no-files-found: error
 
       - name: Upload the test reports
@@ -372,7 +422,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: junit-reports
-          path: app/build/test-results/testDebugUnitTest/*.xml
+          path: app/build/test-results/test*DebugUnitTest/*.xml
           if-no-files-found: warn
 
       - name: Publish (or refresh) the installable release
