@@ -36,7 +36,7 @@ class KwsAssetInstaller(private val context: Context) {
         if (children.isEmpty()) {
             val fileName = assetPath.substringAfterLast('/')
             if (!isRequiredAsset(fileName)) return
-            val target = File(targetDirectory, fileName)
+            val target = if (targetDirectory.name == fileName) targetDirectory else File(targetDirectory, fileName)
             context.assets.open(assetPath).use { input ->
                 val bytes = input.readBytes()
                 val hash = MessageDigest.getInstance("SHA-256")
