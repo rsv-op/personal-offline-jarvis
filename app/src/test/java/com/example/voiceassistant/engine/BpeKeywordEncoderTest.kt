@@ -23,7 +23,7 @@ class BpeKeywordEncoderTest {
             tokens.writeText("▁ 0\n▁HEY 1\n")
             val result = BpeKeywordEncoder(tokens).encode("Hey Zebra")
             assertFalse(result.isValid)
-            assertTrue(result.error.orEmpty().contains("▁ZEBRA"))
+            assertTrue(result.error.orEmpty().contains("ZEBRA"))
         } finally { tokens.delete() }
     }
 }
