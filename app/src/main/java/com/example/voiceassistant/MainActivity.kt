@@ -93,7 +93,6 @@ import com.example.voiceassistant.engine.TriggerConfigRepository.Sensitivity
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.text.input.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import android.content.pm.ApplicationInfo
 import com.example.voiceassistant.wake.WakeWordForegroundService
