@@ -12,7 +12,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28])
+@Config(sdk = [34])
 class TriggerConfigRepositoryTest {
     @Test fun `custom trigger persists and generates BPE keyword file`() {
         val context = ApplicationProvider.getApplicationContext<Context>()

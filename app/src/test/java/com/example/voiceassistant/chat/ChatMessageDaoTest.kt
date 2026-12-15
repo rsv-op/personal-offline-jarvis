@@ -25,7 +25,7 @@ import org.robolectric.annotation.Config
  *     by a process death, and is marked as such.
  */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [33])
+@Config(sdk = [34])
 class ChatMessageDaoTest {
 
     private lateinit var database: ChatDatabase
