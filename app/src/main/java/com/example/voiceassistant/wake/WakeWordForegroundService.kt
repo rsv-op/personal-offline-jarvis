@@ -289,18 +289,25 @@ class WakeWordForegroundService : Service() {
         if (!listening || commandActive) return
         commandActive = true
         commandJob = scope.launch {
+            val livePcmAvailable = settings.read().speechInputEngineId != "android-system"
             ListenerStateStore.update {
                 it.copy(isCommandActive = true, status = "JARVIS · capture one 5 s command", error = null)
             }
-            runCatching { audioCapture.stop() }
+            if (!livePcmAvailable) runCatching { audioCapture.stop() }
             earcon.playWakeAcknowledgement()
-            delay(170L)
+            delay(180L)
             var transcript: String? = null
             try {
                 val input = registry.createSpeechInputEngine()
                 speechEngine = input
                 try {
-                    transcript = input.captureSingleCommand(5_000L)
+                    transcript = if (livePcmAvailable) {
+                        val marker = audioCapture.currentFrameSequence()
+                        val preRoll = audioCapture.preRollSnapshot()
+                        input.captureSingleCommand(5_000L, preRoll, audioCapture.liveFramesAfter(marker))
+                    } else {
+                        input.captureSingleCommand(5_000L)
+                    }
                 } finally {
                     // No recognizer remains resident while a response/model is running or when idle.
                     input.release()
@@ -336,7 +343,7 @@ class WakeWordForegroundService : Service() {
                     earcon.stop()
                     commandActive = false
                     if (listening) {
-                        runCatching { audioCapture.start() }
+                        if (!livePcmAvailable) runCatching { audioCapture.start() }
                         ListenerStateStore.update {
                             it.copy(isCommandActive = false, status = "Far-field listening · KWS only")
                         }

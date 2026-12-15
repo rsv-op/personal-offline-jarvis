@@ -743,7 +743,11 @@ private fun ModelsPage(
                 EngineDropdown(
                     "Speech Input Engine",
                     selection.speechInputEngineId,
-                    listOf("sherpa-command" to "Sherpa-ONNX one-shot STT", "android-system" to "Android on-device STT"),
+                    listOf(
+                        "sherpa-command" to "Sherpa-ONNX offline STT",
+                        "android-system" to "Android on-device STT",
+                        "whisper-cpp" to "Whisper.cpp (.bin)",
+                    ),
                     enabled = !isBusy,
                 ) { onEngineSelection(null, it, null) }
                 val responses = buildList {

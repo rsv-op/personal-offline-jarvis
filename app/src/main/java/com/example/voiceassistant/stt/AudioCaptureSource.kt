@@ -25,6 +25,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -33,12 +36,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
+import java.util.concurrent.atomic.AtomicLong
 
 /** Repository capture source: 16 kHz mono PCM in 100 ms frames with far-field hardware gain. */
 class AudioCaptureSource @Inject constructor(@ApplicationContext private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _frames = MutableSharedFlow<ShortArray>(extraBufferCapacity = 4)
     val frames: SharedFlow<ShortArray> = _frames.asSharedFlow()
+    data class CapturedFrame(val sequence: Long, val samples: ShortArray)
+    private val _timestampedFrames = MutableSharedFlow<CapturedFrame>(replay = 128, extraBufferCapacity = 4)
+    val timestampedFrames: SharedFlow<CapturedFrame> = _timestampedFrames.asSharedFlow()
+    private val frameSequence = AtomicLong(0L)
     private val _errors = MutableSharedFlow<Throwable>(extraBufferCapacity = 1)
     val errors: SharedFlow<Throwable> = _errors.asSharedFlow()
     private val _levelDb = MutableStateFlow(-60f)
@@ -46,6 +54,13 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
 
     val stats = AudioDiagnostics.CaptureStats()
     val rollingBuffer = AudioDiagnostics.RollingAudioBuffer(capacitySamples = 160_000)
+    /** Exact 500 ms 16 kHz mono pre-roll window (8,000 signed 16-bit samples). */
+    val preRollBuffer = AudioDiagnostics.RollingAudioBuffer(capacitySamples = SAMPLE_RATE_HZ / 2)
+
+    fun currentFrameSequence(): Long = frameSequence.get()
+    fun preRollSnapshot(): ShortArray = preRollBuffer.snapshot()
+    fun liveFramesAfter(sequence: Long): Flow<ShortArray> = timestampedFrames
+        .filter { it.sequence > sequence }.map { it.samples }
     private val lifecycleMutex = Mutex()
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var captureRequested = false
@@ -53,7 +68,6 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
     private var handoffJob: Job? = null
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     @Volatile private var routeCallbackRegistered = false
-    @Volatile private var agcGain = 1f
     private val routeCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = restartForRouteChange()
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = restartForRouteChange()
@@ -102,7 +116,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
 
         registerRouteCallback()
         rollingBuffer.clear()
-        agcGain = 1f
+        preRollBuffer.clear()
         stats.framesDelivered = 0
         stats.framesReadZero = 0
         stats.readErrors = 0
@@ -126,12 +140,14 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
                         val latency = (System.nanoTime() - readStartNanos) / 1_000L
                         stats.lastReadLatencyMicros = latency
                         if (count > 0) {
-                            val copy = normalizeAgc(frame, count)
+                            val copy = PcmRmsNormalizer.normalize(if (count == frame.size) frame else frame.copyOf(count))
                             stats.framesDelivered++
                             stats.totalReadLatencyMicros += latency
                             rollingBuffer.append(copy)
+                            preRollBuffer.append(copy)
                             _levelDb.value = AudioDiagnostics.levelOf(copy).peakDb
                             _frames.emit(copy)
+                            _timestampedFrames.emit(CapturedFrame(frameSequence.incrementAndGet(), copy))
                         } else if (count == 0) {
                             stats.framesReadZero++
                         } else if (count == AudioRecord.ERROR_INVALID_OPERATION || count == AudioRecord.ERROR_BAD_VALUE) {
@@ -152,24 +168,6 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
             audioRecord.release()
             throw error
         }
-    }
-
-    private fun normalizeAgc(frame: ShortArray, count: Int): ShortArray {
-        if (count <= 0) return ShortArray(0)
-        var sumSquares = 0.0
-        var peak = 0
-        for (i in 0 until count) {
-            val sample = frame[i].toInt()
-            sumSquares += sample.toDouble() * sample
-            peak = maxOf(peak, kotlin.math.abs(sample))
-        }
-        val rms = kotlin.math.sqrt(sumSquares / count).toFloat()
-        val targetRms = 32767f * 0.12589254f // -18 dBFS
-        val desiredGain = if (rms < 1f) 1f else (targetRms / rms).coerceIn(0.25f, 12f)
-        val smoothing = if (desiredGain < agcGain) 0.35f else 0.08f
-        agcGain += (desiredGain - agcGain) * smoothing
-        val peakGain = if (peak == 0) agcGain else minOf(agcGain, 32000f / peak)
-        return ShortArray(count) { i -> (frame[i] * peakGain).toInt().coerceIn(-32768, 32767).toShort() }
     }
 
     private fun registerRouteCallback() {
