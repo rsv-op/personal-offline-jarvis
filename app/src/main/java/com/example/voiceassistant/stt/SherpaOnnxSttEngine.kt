@@ -33,8 +33,12 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
         release()
         val directory = File(modelPath)
         require(directory.isDirectory) { "the model folder does not exist" }
-        val tokens = File(directory, "tokens.txt")
-        require(tokens.isFile && tokens.length() > 0L) { "tokens.txt is missing or empty" }
+        val tokens = directory.walkTopDown().firstOrNull {
+            it.isFile && it.name.endsWith("tokens.txt", ignoreCase = true)
+        }
+        require(tokens != null && tokens.length() > 0L && !tokens.readText().isBlank()) {
+            "tokens.txt is missing or empty"
+        }
         val detected = SherpaSttModelArchitecture.detect(directory)
             ?: throw IllegalArgumentException("No supported Whisper, Moonshine or transducer ONNX model found in $modelPath")
         val modelBytes = directory.walkTopDown().filter(File::isFile).sumOf(File::length)

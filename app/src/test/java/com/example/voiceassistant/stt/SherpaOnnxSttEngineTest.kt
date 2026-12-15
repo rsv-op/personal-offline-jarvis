@@ -77,7 +77,7 @@ class SherpaOnnxSttEngineTest {
 
         val message = initializeExpectingFailure(directory.absolutePath)
 
-        assertTrue(message, message.contains("tokens.txt is empty"))
+        assertEquals("tokens.txt is missing or empty", message)
     }
 
     @Test
