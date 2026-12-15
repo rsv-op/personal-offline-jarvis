@@ -1,5 +1,7 @@
 import org.gradle.api.Task
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.api.tasks.Copy
+import org.gradle.api.tasks.testing.Test
 import java.net.URL
 
 plugins {
@@ -9,6 +11,28 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.dagger.hilt.android")
     id("com.google.devtools.ksp")
+}
+
+val enableWhisperCpp = providers.gradleProperty("enableWhisperCpp")
+    .map(String::toBoolean)
+    .orElse(true)
+    .get()
+
+val robolectricSdk = configurations.create("robolectricSdk") {
+    isCanBeResolved = true
+    isCanBeConsumed = false
+}
+val robolectricDepsDir = layout.buildDirectory.dir("robolectric-deps")
+val prepareRobolectricDeps = tasks.register<Copy>("prepareRobolectricDeps") {
+    from(robolectricSdk)
+    into(robolectricDepsDir)
+    outputs.dir(robolectricDepsDir)
+}
+
+tasks.withType<Test>().configureEach {
+    dependsOn("prepareRobolectricDeps")
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", robolectricDepsDir.get().asFile.absolutePath)
 }
 
 android {
@@ -21,6 +45,7 @@ android {
         targetSdk = 36
         versionCode = System.getenv("JARVIS_VERSION_CODE")?.toIntOrNull() ?: 1
         versionName = "1.1.0-kws"
+        buildConfigField("boolean", "WHISPER_CPP_ENABLED", enableWhisperCpp.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
@@ -125,7 +150,43 @@ android.sourceSets["main"].jniLibs.srcDirs(
     sherpaJniRoot.map { it.dir("jni") },
     sherpaJniRoot.map { it.dir("lib") },
 )
-tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(extractSherpaJniLibs) }
+val whisperCppSource = layout.projectDirectory.dir("src/main/cpp/whisper")
+val whisperCppJniRoot = layout.buildDirectory.dir("whisper-jni")
+val buildWhisperCpp = tasks.register("buildWhisperCpp") {
+    group = "build"
+    onlyIf { enableWhisperCpp }
+    inputs.dir(whisperCppSource)
+    outputs.dir(whisperCppJniRoot)
+    doLast {
+        check(File(whisperCppSource.asFile, "include/whisper.h").isFile &&
+            File(whisperCppSource.asFile, "ggml/src/ggml.c").isFile) {
+            "Vendored whisper.cpp v1.7.6 sources are incomplete"
+        }
+        val ndk = providers.environmentVariable("ANDROID_NDK_HOME").orNull
+            ?: providers.environmentVariable("ANDROID_NDK_ROOT").orNull
+            ?: android.ndkDirectory.absolutePath
+        val output = whisperCppJniRoot.get().asFile
+        val build = File(layout.buildDirectory.get().asFile, "whisper-native-build")
+        output.mkdirs()
+        exec {
+            commandLine(
+                "cmake", "-S", file("src/main/cpp/whisper-bridge").absolutePath,
+                "-B", build.absolutePath,
+                "-DWHISPER_SRC_DIR=${whisperCppSource.asFile.absolutePath}",
+                "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
+                "-DANDROID_NDK=$ndk", "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-26",
+                "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${output.absolutePath}/arm64-v8a",
+            )
+        }
+        exec { commandLine("cmake", "--build", build.absolutePath, "--target", "whisper_jni", "--parallel") }
+        check(File(output, "arm64-v8a/libwhisper_jni.so").isFile) { "whisper.cpp JNI library was not produced" }
+    }
+}
+android.sourceSets["main"].jniLibs.srcDir(whisperCppJniRoot)
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(extractSherpaJniLibs)
+    if (enableWhisperCpp) dependsOn(buildWhisperCpp)
+}
 
 // Preserve the repository's real GGUF backend, fetched at a pinned revision rather than vendored.
 val llamaCppTag = "b12189"
@@ -191,6 +252,9 @@ dependencies {
     testImplementation("org.mockito:mockito-core:5.5.0")
     testImplementation("org.mockito.kotlin:mockito-kotlin:5.1.0")
     testImplementation("org.robolectric:robolectric:4.11.1")
+    add(robolectricSdk.name, "org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
+    add(robolectricSdk.name, "org.robolectric:android-all-instrumented:13-robolectric-9030017-i4")
+    add(robolectricSdk.name, "org.robolectric:android-all-instrumented:9-robolectric-4913185-2-i4")
     testImplementation("androidx.test:core:1.5.0")
     testImplementation("androidx.test.ext:junit:1.1.5")
     testImplementation("androidx.compose.ui:ui-test-junit4")

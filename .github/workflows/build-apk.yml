@@ -79,7 +79,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          gradle testOfflineDebugUnitTest assembleOfflineDebug assembleOfflineRelease --stacktrace --no-daemon 2>&1 | tee gradle-build.log
+          gradle -PenableWhisperCpp=true testOfflineDebugUnitTest assembleOfflineDebug assembleOfflineRelease --stacktrace --no-daemon 2>&1 | tee gradle-build.log
 
       - name: Upload Gradle build log
         if: always()

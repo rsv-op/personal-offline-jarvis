@@ -6,14 +6,15 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.example.voiceassistant.generation.llama.LlamaModelStore
+import com.example.voiceassistant.stt.SherpaSttModelArchitecture
 import java.io.File
-import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 enum class ModelFileKind(val label: String) {
     KWS_ONNX("KWS model part"),
     STT_ONNX("STT model part"),
+    WHISPER_BIN("Whisper.cpp model"),
     KEYWORDS("Wake phrases"),
     GGUF("llama.cpp model"),
     LITE_RT_LM("LiteRT-LM model"),
@@ -95,7 +96,7 @@ class ModelFolderRepository(private val context: Context) {
         val root = linkedRoot() ?: throw IllegalStateException("Select a device folder first")
         val originalName = displayName(sourceUri) ?: "imported-model"
         require(kindOf(originalName, emptySet()) != null || originalName.endsWith(".onnx", true)) {
-            "Choose .onnx, .litertlm, .tflite, .gguf or keywords.txt"
+            "Choose .onnx, .bin, .litertlm, .tflite, .gguf or keywords.txt"
         }
         val safeName = originalName.replace(Regex("[^A-Za-z0-9._() -]"), "_").take(120).ifBlank { "model-file" }
         val uniqueName = uniqueName(root, safeName)
@@ -168,6 +169,14 @@ class ModelFolderRepository(private val context: Context) {
                     isKws,
                 )
             }
+            ModelFileKind.WHISPER_BIN -> {
+                val directory = privateDirectory("stt-whisper")
+                val target = File(directory, "whisper-model.bin")
+                copyDocument(source, target)
+                settings.update { it.copy(activeSttDirectory = target.absolutePath, speechInputEngineId = "whisper-cpp") }
+                markActive("stt", item.uri)
+                ActivationResult("${item.name} activated for Whisper.cpp speech input.", false)
+            }
             ModelFileKind.GGUF -> {
                 val path = LlamaModelStore(appContext).importModel(Uri.parse(item.uri))
                 settings.update { it.copy(activeLocalModel = path, responseEngineId = "local-model") }
@@ -197,18 +206,23 @@ class ModelFolderRepository(private val context: Context) {
         children.forEach { child ->
             val name = child.name ?: return@forEach
             val required = name == "tokens.txt" ||
-                (includeKeywords && name == "keywords.txt") ||
-                (name.endsWith(".onnx") && listOf("encoder-", "decoder-", "joiner-").any(name::startsWith))
+                (includeKeywords && name == "keywords.txt") || name.endsWith(".onnx", ignoreCase = true)
             if (child.isFile && required) copyDocument(child, File(target, name))
         }
         val tokens = File(target, "tokens.txt")
         require(tokens.isFile && tokens.length() > 0) { "The model folder has no non-empty tokens.txt" }
-        listOf("encoder-", "decoder-", "joiner-").forEach { prefix ->
-            require(target.listFiles()?.any { it.name.startsWith(prefix) && it.length() > 0 } == true) {
-                "The model folder is missing a non-empty $prefix*.onnx file"
+        if (includeKeywords) {
+            listOf("encoder-", "decoder-", "joiner-").forEach { prefix ->
+                require(target.listFiles()?.any { it.name.startsWith(prefix) && it.length() > 0 } == true) {
+                    "The KWS folder is missing a non-empty $prefix*.onnx file"
+                }
+            }
+            require(File(target, "keywords.txt").isFile) { "KWS folder has no keywords.txt" }
+        } else {
+            require(SherpaSttModelArchitecture.detect(target) != null) {
+                "The folder does not contain a supported sherpa-onnx Whisper, Moonshine, or transducer model"
             }
         }
-        if (includeKeywords) require(File(target, "keywords.txt").isFile) { "KWS folder has no keywords.txt" }
     }
 
     private fun copyDocument(source: DocumentFile, target: File) {
@@ -261,7 +275,7 @@ class ModelFolderRepository(private val context: Context) {
 
     private fun isActive(item: ModelFileItem): Boolean = when (item.kind) {
         ModelFileKind.KWS_ONNX -> activationPrefs.getString("kws", null) == item.uri
-        ModelFileKind.STT_ONNX -> activationPrefs.getString("stt", null) == item.uri
+        ModelFileKind.STT_ONNX, ModelFileKind.WHISPER_BIN -> activationPrefs.getString("stt", null) == item.uri
         ModelFileKind.KEYWORDS -> activationPrefs.getString("keywords", null) == item.uri
         else -> activationPrefs.getString("local", null) == item.uri
     }
@@ -281,18 +295,8 @@ class ModelFolderRepository(private val context: Context) {
         uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
     )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
 
-    private fun kindOf(name: String, siblings: Set<String>): ModelFileKind? {
-        val lower = name.lowercase(Locale.ROOT)
-        return when {
-            lower == "keywords.txt" -> ModelFileKind.KEYWORDS
-            lower.endsWith(".gguf") -> ModelFileKind.GGUF
-            lower.endsWith(".litertlm") -> ModelFileKind.LITE_RT_LM
-            lower.endsWith(".tflite") -> ModelFileKind.TFLITE
-            lower.endsWith(".onnx") -> if (siblings.any { it.equals("keywords.txt", true) })
-                ModelFileKind.KWS_ONNX else ModelFileKind.STT_ONNX
-            else -> null
-        }
-    }
+    private fun kindOf(name: String, siblings: Set<String>): ModelFileKind? =
+        ModelFileClassifier.classify(name, siblings)
 
     private companion object {
         const val MAX_IMPORT_BYTES = 4_000_000_000L

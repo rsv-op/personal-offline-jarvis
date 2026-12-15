@@ -22,4 +22,5 @@ data class WakeEvent(
     val trigger: WakeTrigger,
     val rawKeyword: String,
     val detectedAtMs: Long = System.currentTimeMillis(),
+    val triggerId: String = trigger.keywordName,
 )

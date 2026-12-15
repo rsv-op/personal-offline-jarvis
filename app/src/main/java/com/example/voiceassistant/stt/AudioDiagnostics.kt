@@ -69,9 +69,9 @@ object AudioDiagnostics {
         private var writeIndex = 0
         private var totalWritten = 0L
 
-        val size: Int get() = min(totalWritten, capacitySamples.toLong()).toInt()
+        @get:Synchronized val size: Int get() = min(totalWritten, capacitySamples.toLong()).toInt()
 
-        fun append(samples: ShortArray) {
+        @Synchronized fun append(samples: ShortArray) {
             if (samples.isEmpty()) return
             for (s in samples) {
                 data[writeIndex] = s
@@ -84,7 +84,7 @@ object AudioDiagnostics {
          * Returns the samples currently in the buffer, oldest first. Allocates a new
          * array of the current size.
          */
-        fun snapshot(): ShortArray {
+        @Synchronized fun snapshot(): ShortArray {
             val n = size
             if (n == 0) return ShortArray(0)
             val out = ShortArray(n)
@@ -99,7 +99,7 @@ object AudioDiagnostics {
             return out
         }
 
-        fun clear() {
+        @Synchronized fun clear() {
             writeIndex = 0
             totalWritten = 0
         }

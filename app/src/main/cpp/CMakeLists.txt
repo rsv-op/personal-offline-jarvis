@@ -54,18 +54,15 @@ if(ANDROID_ABI STREQUAL "arm64-v8a")
     set(GGML_SYSTEM_ARCH "ARM")
     # KleidiAI gives the best NEON/dotprod kernels on ARMv8.2-A and above.
     #
-    # The cache entries are written with FORCE because ggml reads them with
-    # `option()` deep inside its own CMakeLists: a plain `set()` here would
-    # shadow the cache entry but the `option()` call would still see the
-    # cached default, so the two would silently disagree.
-    #
-    # FORCE also makes these overridable from the command line in the way we
-    # need: a build can pass -DGGML_CPU_KLEIDIAI=OFF to fall back to the
-    # standard ARM NEON kernels if the upstream KleidiAI download is ever
-    # unavailable. (KleidiAI is fetched by ggml with FetchContent at
-    # configure time, so it is a build-time network dependency.)
-    set(GGML_CPU_KLEIDIAI ON CACHE BOOL "ggml: use KleidiAI optimized kernels if applicable")
-    set(GGML_OPENMP ON CACHE BOOL "ggml: use OpenMP")
+    # Keep cross-compilation deterministic: use an explicit ARM architecture flag
+    # rather than compiler-native detection, and do not make OpenMP a toolchain dependency.
+    set(GGML_CPU_ARM_ARCH "armv8.2-a+dotprod" CACHE STRING "ggml ARM architecture" FORCE)
+    set(GGML_NATIVE OFF CACHE BOOL "ggml: do not optimize for the build host" FORCE)
+    set(GGML_OPENMP OFF CACHE BOOL "ggml: disable OpenMP for Android" FORCE)
+
+    # Avoid configure-time micro-kernel downloads: baseline ggml NEON/dotprod
+    # kernels are fully local to the vendored source tree.
+    set(GGML_CPU_KLEIDIAI OFF CACHE BOOL "ggml: disable external KleidiAI fetch" FORCE)
     set(JARVIS_BUILD_LLAMA ON)
 else()
     # The llama.cpp path is arm64-v8a only. The app still ships 32-bit
