@@ -30,7 +30,9 @@ val prepareRobolectricDeps = tasks.register<Copy>("prepareRobolectricDeps") {
 }
 
 tasks.withType<Test>().configureEach {
-    dependsOn(prepareRobolectricDeps)
+    dependsOn("prepareRobolectricDeps")
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", robolectricDepsDir.get().asFile.absolutePath)
 }
 
 android {
@@ -107,13 +109,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    testOptions {
-        unitTests.isIncludeAndroidResources = true
-        unitTests.all {
-            systemProperty("robolectric.offline", "true")
-            systemProperty("robolectric.dependency.dir", robolectricDepsDir.get().asFile.absolutePath)
-        }
-    }
+    testOptions { unitTests.isIncludeAndroidResources = true }
     lint { abortOnError = false }
 }
 
