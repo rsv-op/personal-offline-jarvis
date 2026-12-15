@@ -131,35 +131,18 @@ android.sourceSets["main"].jniLibs.srcDirs(
     sherpaJniRoot.map { it.dir("jni") },
     sherpaJniRoot.map { it.dir("lib") },
 )
-val whisperCppTag = "v1.7.6"
-val whisperCppRoot = layout.buildDirectory.dir("whisper.cpp")
-val whisperCppSource = whisperCppRoot.map { it.dir("whisper.cpp-1.7.6") }
+val whisperCppSource = layout.projectDirectory.dir("src/main/cpp/whisper")
 val whisperCppJniRoot = layout.buildDirectory.dir("whisper-jni")
-val fetchWhisperCpp = tasks.register("fetchWhisperCpp") {
-    group = "build"
-    outputs.dir(whisperCppSource)
-    onlyIf { enableWhisperCpp }
-    doLast {
-        val source = whisperCppSource.get().asFile
-        if (!File(source, "include/whisper.h").isFile) {
-            val root = whisperCppRoot.get().asFile
-            val archive = File(root, "whisper.cpp.tar.gz")
-            root.mkdirs()
-            URL("https://codeload.github.com/ggerganov/whisper.cpp/tar.gz/refs/tags/$whisperCppTag")
-                .openStream().use { input -> archive.outputStream().use { output -> input.copyTo(output) } }
-            exec { commandLine("tar", "xzf", archive.absolutePath, "-C", root.absolutePath) }
-            archive.delete()
-        }
-        check(File(source, "include/whisper.h").isFile) { "Pinned whisper.cpp source is incomplete" }
-    }
-}
 val buildWhisperCpp = tasks.register("buildWhisperCpp") {
     group = "build"
-    dependsOn(fetchWhisperCpp)
     onlyIf { enableWhisperCpp }
     inputs.dir(whisperCppSource)
     outputs.dir(whisperCppJniRoot)
     doLast {
+        check(File(whisperCppSource.asFile, "include/whisper.h").isFile &&
+            File(whisperCppSource.asFile, "ggml/src/ggml.c").isFile) {
+            "Vendored whisper.cpp v1.7.6 sources are incomplete"
+        }
         val ndk = providers.environmentVariable("ANDROID_NDK_HOME").orNull
             ?: providers.environmentVariable("ANDROID_NDK_ROOT").orNull
             ?: android.ndkDirectory.absolutePath
@@ -170,7 +153,7 @@ val buildWhisperCpp = tasks.register("buildWhisperCpp") {
             commandLine(
                 "cmake", "-S", file("src/main/cpp/whisper-bridge").absolutePath,
                 "-B", build.absolutePath,
-                "-DWHISPER_SRC_DIR=${whisperCppSource.get().asFile.absolutePath}",
+                "-DWHISPER_SRC_DIR=${whisperCppSource.asFile.absolutePath}",
                 "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
                 "-DANDROID_NDK=$ndk", "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-26",
                 "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${output.absolutePath}/arm64-v8a",
