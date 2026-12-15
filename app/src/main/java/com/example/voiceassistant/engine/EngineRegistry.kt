@@ -14,6 +14,7 @@ class EngineRegistry(context: Context) {
 
     fun createSpeechInputEngine(): SpeechInputEngine = when (settings.read().speechInputEngineId) {
         "android-system" -> AndroidSystemSttEngine(appContext)
+        "whisper-cpp" -> WhisperCppSttEngine(appContext) { settings.read().activeSttDirectory }
         else -> SherpaOnnxCommandEngine(appContext) {
             settings.read().activeSttDirectory
                 ?: com.example.voiceassistant.stt.SherpaOnnxModelStore(appContext).installedModelPath()

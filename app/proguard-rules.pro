@@ -1,4 +1,5 @@
 -keep class com.k2fsa.sherpa.onnx.** { *; }
 -keepclassmembers class com.example.voiceassistant.generation.llama.LlamaNative { *; }
+-keep class com.example.voiceassistant.engine.WhisperCppSttEngine { *; }
 -keep class com.example.voiceassistant.engine.LanBridgeResponseEngine { *; }
 -dontwarn com.k2fsa.sherpa.onnx.**

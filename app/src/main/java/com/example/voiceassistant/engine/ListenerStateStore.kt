@@ -12,6 +12,7 @@ data class ListenerUiState(
     val lastTranscript: String = "No command captured yet",
     val lastResponse: String = "Offline and ready",
     val lastTrigger: WakeTrigger? = null,
+    val lastTriggerId: String? = null,
     val lastTriggerAtMs: Long = 0L,
     val pendingAction: String? = null,
     val audioLevelDb: Float = -60f,

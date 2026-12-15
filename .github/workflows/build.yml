@@ -127,7 +127,7 @@ jobs:
           JARVIS_VERSION_CODE: ${{ github.run_number }}
         run: |
           set -o pipefail
-          gradle --no-daemon --stacktrace :app:testOfflineDebugUnitTest :app:testBridgeDebugUnitTest :app:assembleOfflineDebug :app:assembleBridgeDebug 2>&1 | tee /tmp/gradle.log
+          gradle -PenableWhisperCpp=true --no-daemon --stacktrace :app:testOfflineDebugUnitTest :app:testBridgeDebugUnitTest :app:assembleOfflineDebug :app:assembleBridgeDebug 2>&1 | tee /tmp/gradle.log
 
       - name: Surface failures as check annotations
         # Gradle logs and artifacts live behind signed storage URLs that cannot always be

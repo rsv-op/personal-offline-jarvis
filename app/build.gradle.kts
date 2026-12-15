@@ -11,6 +11,11 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+val enableWhisperCpp = providers.gradleProperty("enableWhisperCpp")
+    .map(String::toBoolean)
+    .orElse(true)
+    .get()
+
 android {
     namespace = "com.example.voiceassistant"
     compileSdk = 36
@@ -21,6 +26,7 @@ android {
         targetSdk = 36
         versionCode = System.getenv("JARVIS_VERSION_CODE")?.toIntOrNull() ?: 1
         versionName = "1.1.0-kws"
+        buildConfigField("boolean", "WHISPER_CPP_ENABLED", enableWhisperCpp.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
@@ -125,7 +131,60 @@ android.sourceSets["main"].jniLibs.srcDirs(
     sherpaJniRoot.map { it.dir("jni") },
     sherpaJniRoot.map { it.dir("lib") },
 )
-tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(extractSherpaJniLibs) }
+val whisperCppTag = "v1.7.6"
+val whisperCppRoot = layout.buildDirectory.dir("whisper.cpp")
+val whisperCppSource = whisperCppRoot.map { it.dir("whisper.cpp-1.7.6") }
+val whisperCppJniRoot = layout.buildDirectory.dir("whisper-jni")
+val fetchWhisperCpp = tasks.register("fetchWhisperCpp") {
+    group = "build"
+    outputs.dir(whisperCppSource)
+    onlyIf { enableWhisperCpp }
+    doLast {
+        val source = whisperCppSource.get().asFile
+        if (!File(source, "include/whisper.h").isFile) {
+            val root = whisperCppRoot.get().asFile
+            val archive = File(root, "whisper.cpp.tar.gz")
+            root.mkdirs()
+            URL("https://codeload.github.com/ggerganov/whisper.cpp/tar.gz/refs/tags/$whisperCppTag")
+                .openStream().use { input -> archive.outputStream().use { output -> input.copyTo(output) } }
+            exec { commandLine("tar", "xzf", archive.absolutePath, "-C", root.absolutePath) }
+            archive.delete()
+        }
+        check(File(source, "include/whisper.h").isFile) { "Pinned whisper.cpp source is incomplete" }
+    }
+}
+val buildWhisperCpp = tasks.register("buildWhisperCpp") {
+    group = "build"
+    dependsOn(fetchWhisperCpp)
+    onlyIf { enableWhisperCpp }
+    inputs.dir(whisperCppSource)
+    outputs.dir(whisperCppJniRoot)
+    doLast {
+        val ndk = providers.environmentVariable("ANDROID_NDK_HOME").orNull
+            ?: providers.environmentVariable("ANDROID_NDK_ROOT").orNull
+            ?: android.ndkDirectory.absolutePath
+        val output = whisperCppJniRoot.get().asFile
+        val build = File(layout.buildDirectory.get().asFile, "whisper-native-build")
+        output.mkdirs()
+        exec {
+            commandLine(
+                "cmake", "-S", file("src/main/cpp/whisper-bridge").absolutePath,
+                "-B", build.absolutePath,
+                "-DWHISPER_SRC_DIR=${whisperCppSource.get().asFile.absolutePath}",
+                "-DCMAKE_TOOLCHAIN_FILE=$ndk/build/cmake/android.toolchain.cmake",
+                "-DANDROID_NDK=$ndk", "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-26",
+                "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=${output.absolutePath}/arm64-v8a",
+            )
+        }
+        exec { commandLine("cmake", "--build", build.absolutePath, "--target", "whisper_jni", "--parallel") }
+        check(File(output, "arm64-v8a/libwhisper_jni.so").isFile) { "whisper.cpp JNI library was not produced" }
+    }
+}
+android.sourceSets["main"].jniLibs.srcDir(whisperCppJniRoot)
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(extractSherpaJniLibs)
+    if (enableWhisperCpp) dependsOn(buildWhisperCpp)
+}
 
 // Preserve the repository's real GGUF backend, fetched at a pinned revision rather than vendored.
 val llamaCppTag = "b12189"

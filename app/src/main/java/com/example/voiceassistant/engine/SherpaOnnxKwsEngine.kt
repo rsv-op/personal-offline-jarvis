@@ -18,7 +18,7 @@ class SherpaOnnxKwsEngine : AcousticWakeWordEngine {
     private var modelDirectory: String? = null
     private var keywordsPath: String? = null
     private var threshold = 0.25f
-    private var tokenLabels: Map<String, WakeTrigger> = emptyMap()
+    private var tokenLabels: Map<String, String> = emptyMap()
 
     @Synchronized
     override fun start(modelDir: String, keywordsFile: String, threshold: Float) {
@@ -37,9 +37,7 @@ class SherpaOnnxKwsEngine : AcousticWakeWordEngine {
         }
 
         tokenLabels = parseKeywordLabels(keywordFile)
-        require(tokenLabels.values.toSet() == WakeTrigger.entries.toSet()) {
-            "keywords.txt must contain exactly BRUV, ARE_YOU_THERE, JARVIS and UNDERSTAND"
-        }
+        require(tokenLabels.isNotEmpty()) { "keywords.txt must contain at least one trigger" }
         this.threshold = threshold.coerceIn(0.10f, 0.60f)
         // Per-line #values override the global config. Keep the source asset pristine, but project
         // the user's slider value into a private runtime file so sensitivity is genuinely live.
@@ -92,9 +90,10 @@ class SherpaOnnxKwsEngine : AcousticWakeWordEngine {
             currentSpotter.decode(currentStream)
             val raw = currentSpotter.getResult(currentStream).keyword.orEmpty().trim()
             if (raw.isNotEmpty()) {
-                val trigger = WakeTrigger.fromKeyword(raw)
-                    ?: tokenLabels[raw.substringBefore(':').trim()]
-                if (trigger != null) event = WakeEvent(trigger, raw)
+                val label = if ('@' in raw) raw.substringAfterLast('@').trim()
+                    else tokenLabels[raw.substringBefore(':').trim()] ?: WakeTrigger.fromKeyword(raw)?.keywordName
+                val trigger = label?.let(WakeTrigger::fromKeyword) ?: if (label != null) WakeTrigger.JARVIS else null
+                if (trigger != null && label != null) event = WakeEvent(trigger, raw, triggerId = label)
                 currentSpotter.reset(currentStream)
                 if (event != null) break
             }
@@ -104,13 +103,15 @@ class SherpaOnnxKwsEngine : AcousticWakeWordEngine {
 
     @Synchronized
     override fun updateThreshold(threshold: Float) {
-        val directory = modelDirectory
-        val keywords = keywordsPath
-        if (directory != null && keywords != null) {
-            start(directory, keywords, threshold)
-        } else {
-            this.threshold = threshold.coerceIn(0.10f, 0.60f)
-        }
+        this.threshold = threshold.coerceIn(0.10f, 0.60f)
+        reloadKeywords()
+    }
+
+    @Synchronized
+    override fun reloadKeywords() {
+        val directory = modelDirectory ?: return
+        val keywords = keywordsPath ?: return
+        start(directory, keywords, threshold)
     }
 
     @Synchronized
@@ -123,16 +124,15 @@ class SherpaOnnxKwsEngine : AcousticWakeWordEngine {
         keywordsPath = null
     }
 
-    private fun parseKeywordLabels(file: File): Map<String, WakeTrigger> = buildMap {
+    private fun parseKeywordLabels(file: File): Map<String, String> = buildMap {
         file.useLines { lines ->
             lines.map(String::trim).filter { it.isNotEmpty() && !it.startsWith("#") }.forEach { line ->
                 val label = line.split(Regex("\\s+")).firstOrNull { it.startsWith("@") }?.removePrefix("@")
-                val trigger = label?.let(WakeTrigger::fromKeyword)
-                if (trigger != null) {
+                if (!label.isNullOrBlank()) {
                     val tokens = line.split(Regex("\\s+"))
                         .takeWhile { !it.startsWith(":") && !it.startsWith("#") && !it.startsWith("@") }
                         .joinToString(" ")
-                    put(tokens, trigger)
+                    put(tokens, label)
                 }
             }
         }
