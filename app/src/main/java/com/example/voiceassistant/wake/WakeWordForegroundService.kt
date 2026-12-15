@@ -49,7 +49,9 @@ class WakeWordForegroundService : Service() {
     private lateinit var registry: EngineRegistry
     private lateinit var audioCapture: AudioCaptureSource
     private lateinit var assets: KwsAssetInstaller
+    private lateinit var triggerConfigs: com.example.voiceassistant.engine.TriggerConfigRepository
     private lateinit var dispatcher: WakeWordDispatcher
+    private var activeModelDirectory: File? = null
     private val earcon = EarconPlayer()
     private var wakeEngine: WakeWordEngine? = null
     private var speechEngine: SpeechInputEngine? = null
@@ -66,6 +68,7 @@ class WakeWordForegroundService : Service() {
         registry = EngineRegistry(this)
         audioCapture = AudioCaptureSource(this)
         assets = KwsAssetInstaller(this)
+        triggerConfigs = com.example.voiceassistant.engine.TriggerConfigRepository(this)
         dispatcher = WakeWordDispatcher(
             deviceAssistantHandoff = { handoffToDeviceAssistant() },
             singleCommand = { startSingleCommand() },
@@ -100,8 +103,12 @@ class WakeWordForegroundService : Service() {
             ACTION_UPDATE_THRESHOLD -> {
                 val threshold = intent?.getFloatExtra(EXTRA_THRESHOLD, settings.read().threshold)
                     ?: settings.read().threshold
-                scope.launch { lifecycleMutex.withLock { wakeEngine?.updateThreshold(threshold) } }
+                scope.launch { lifecycleMutex.withLock {
+                    settings.update { it.copy(threshold = threshold) }
+                    refreshKeywordsLocked()
+                } }
             }
+            ACTION_RELOAD_KEYWORDS -> scope.launch { lifecycleMutex.withLock { refreshKeywordsLocked() } }
             ACTION_RECONFIGURE -> scope.launch {
                 lifecycleMutex.withLock { if (listening) restartWakeEngineLocked() }
             }
@@ -126,9 +133,8 @@ class WakeWordForegroundService : Service() {
                     val bundled = assets.installBundled()
                     val selection = settings.read()
                     val modelDirectory = selection.activeKwsDirectory?.let(::File) ?: bundled
-                    val keywords = selection.activeKeywordsFile?.let(::File)
-                        ?: File(modelDirectory, "keywords.txt").takeIf(File::isFile)
-                        ?: assets.bundledKeywords()
+                    activeModelDirectory = modelDirectory
+                    val keywords = triggerConfigs.writeKeywords(modelDirectory, selection.threshold)
                     wakeEngine = registry.createWakeWordEngine().also {
                         it.start(modelDirectory.absolutePath, keywords.absolutePath, selection.threshold)
                     }
@@ -187,9 +193,69 @@ class WakeWordForegroundService : Service() {
 
     private fun handleWakeEvent(event: com.example.voiceassistant.engine.WakeEvent) {
         ListenerStateStore.update {
-            it.copy(lastTrigger = event.trigger, lastTriggerAtMs = event.detectedAtMs, error = null)
+            it.copy(lastTrigger = event.trigger, lastTriggerId = event.triggerId, lastTriggerAtMs = event.detectedAtMs, error = null)
         }
-        scope.launch { dispatcher.dispatch(event) }
+        scope.launch {
+            val config = triggerConfigs.all().firstOrNull { it.label == event.triggerId }
+            val assignedAction = config?.action
+            if (assignedAction == null) {
+                dispatcher.dispatch(event)
+            } else {
+                com.example.voiceassistant.engine.TriggerActionDispatcher(
+                    openAssistant = { handoffToDeviceAssistant() },
+                    offlineAction = { runOfflineAction(it) },
+                    launchApp = ::launchInstalledApp,
+                    captureCommand = ::startSingleCommand,
+                    confirmOrStop = ::handleUnderstand,
+                ).dispatch(assignedAction)
+            }
+        }
+    }
+
+    private suspend fun refreshKeywordsLocked() {
+        val directory = activeModelDirectory ?: return
+        val file = triggerConfigs.writeKeywords(directory, settings.read().threshold)
+        wakeEngine?.reloadKeywords()
+        ListenerStateStore.update { it.copy(status = if (it.isRunning) "Trigger words reloaded · live" else it.status) }
+    }
+
+    private suspend fun runOfflineAction(action: com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction?) {
+        try {
+            when (action) {
+                com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.FLASHLIGHT_TOGGLE -> {
+                    val enabled = !settings.read().torchEnabled
+                    val message = com.example.voiceassistant.engine.FlashlightExecutor(this).setEnabled(enabled)
+                    settings.update { it.copy(torchEnabled = enabled) }
+                    ListenerStateStore.update { it.copy(lastResponse = message) }
+                }
+                com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.FLASHLIGHT_ON,
+                com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.FLASHLIGHT_OFF -> {
+                    val enabled = action == com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.FLASHLIGHT_ON
+                    val message = com.example.voiceassistant.engine.FlashlightExecutor(this).setEnabled(enabled)
+                    settings.update { it.copy(torchEnabled = enabled) }
+                    ListenerStateStore.update { it.copy(lastResponse = message) }
+                }
+                com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.OPEN_CAMERA ->
+                    startActivity(Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.OPEN_SETTINGS ->
+                    startActivity(Intent(android.provider.Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.MEDIA_PLAY_PAUSE -> {
+                    val audio = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                    val down = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    val up = android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    audio.dispatchMediaKeyEvent(down); audio.dispatchMediaKeyEvent(up)
+                }
+                null -> Unit
+            }
+        } catch (error: Exception) {
+            ListenerStateStore.setError(error.message ?: "Offline action failed")
+        }
+    }
+
+    private fun launchInstalledApp(packageName: String?) {
+        val launch = packageName?.let(packageManager::getLaunchIntentForPackage)
+        if (launch == null) ListenerStateStore.setError("Selected app is no longer installed")
+        else startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
     private suspend fun handoffToDeviceAssistant() {
@@ -201,8 +267,9 @@ class WakeWordForegroundService : Service() {
             startActivity(Intent("android.intent.action.VOICE_ASSIST").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             updateNotification("Device assistant active · listener resumes in 4 seconds")
             scope.launch {
-                delay(4_000L)
+                delay(4_100L)
                 if (listening && !commandActive) {
+                    wakeEngine?.reloadKeywords()
                     ListenerStateStore.update { it.copy(status = "Far-field listening · KWS only") }
                     updateNotification("Listening offline · STT and LLM unloaded")
                 }
@@ -309,9 +376,8 @@ class WakeWordForegroundService : Service() {
             val bundled = assets.installBundled()
             val selection = settings.read()
             val directory = selection.activeKwsDirectory?.let(::File) ?: bundled
-            val keywords = selection.activeKeywordsFile?.let(::File)
-                ?: File(directory, "keywords.txt").takeIf(File::isFile)
-                ?: assets.bundledKeywords()
+            activeModelDirectory = directory
+            val keywords = triggerConfigs.writeKeywords(directory, selection.threshold)
             wakeEngine?.release()
             wakeEngine = registry.createWakeWordEngine().also {
                 it.start(directory.absolutePath, keywords.absolutePath, selection.threshold)
@@ -415,6 +481,7 @@ class WakeWordForegroundService : Service() {
         const val ACTION_START = "com.example.voiceassistant.wake.START"
         const val ACTION_STOP = "com.example.voiceassistant.wake.STOP"
         const val ACTION_UPDATE_THRESHOLD = "com.example.voiceassistant.wake.THRESHOLD"
+        const val ACTION_RELOAD_KEYWORDS = "com.example.voiceassistant.wake.RELOAD_KEYWORDS"
         const val ACTION_RECONFIGURE = "com.example.voiceassistant.wake.RECONFIGURE"
         const val ACTION_UNDERSTAND = "com.example.voiceassistant.wake.UNDERSTAND"
         const val ACTION_CANCEL_PENDING = "com.example.voiceassistant.wake.CANCEL_PENDING"

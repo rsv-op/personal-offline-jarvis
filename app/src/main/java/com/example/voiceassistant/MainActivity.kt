@@ -82,6 +82,20 @@ import com.example.voiceassistant.engine.ListenerUiState
 import com.example.voiceassistant.engine.ModelFileItem
 import com.example.voiceassistant.engine.ModelFolderRepository
 import com.example.voiceassistant.engine.WakeTrigger
+import com.example.voiceassistant.engine.KwsAssetInstaller
+import com.example.voiceassistant.engine.BpeKeywordEncoder
+import com.example.voiceassistant.engine.TriggerConfigRepository
+import com.example.voiceassistant.engine.TriggerConfigRepository.Trigger
+import com.example.voiceassistant.engine.TriggerConfigRepository.AssignedAction
+import com.example.voiceassistant.engine.TriggerConfigRepository.ActionType
+import com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction
+import com.example.voiceassistant.engine.TriggerConfigRepository.Sensitivity
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.text.input.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import android.content.pm.ApplicationInfo
 import com.example.voiceassistant.wake.WakeWordForegroundService
 import java.text.DateFormat
 import java.util.Date
@@ -91,6 +105,8 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private lateinit var settings: EngineSettings
     private lateinit var repository: ModelFolderRepository
+    private lateinit var triggerRepository: TriggerConfigRepository
+    private val triggerConfigs = mutableStateOf<List<Trigger>>(emptyList())
     private val modelFiles = mutableStateOf<List<ModelFileItem>>(emptyList())
     private val busy = mutableStateOf(false)
     private val notice = mutableStateOf<String?>(null)
@@ -124,11 +140,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         settings = EngineSettings(this)
         repository = ModelFolderRepository(this)
+        triggerRepository = TriggerConfigRepository(this)
+        triggerConfigs.value = triggerRepository.all()
+        runCatching { KwsAssetInstaller(this).installBundled() }
         setContent {
             JarvisKwsTheme {
                 val listener by ListenerStateStore.state.collectAsState()
                 val selection by settings.selection.collectAsState()
                 val files by modelFiles
+                val triggers by triggerConfigs
                 val isBusy by busy
                 val snackbar = remember { SnackbarHostState() }
                 LaunchedEffect(notice.value) {
@@ -141,10 +161,14 @@ class MainActivity : ComponentActivity() {
                     listener = listener,
                     selection = selection,
                     files = files,
+                    triggers = triggers,
+                    tokensFile = java.io.File(selection.activeKwsDirectory ?: java.io.File(filesDir, "models/kws-bundled").path, "tokens.txt"),
                     isBusy = isBusy,
                     snackbar = snackbar,
                     onToggleListener = ::toggleListener,
                     onThreshold = ::updateThreshold,
+                    onSaveTrigger = ::saveTrigger,
+                    onDeleteTrigger = ::deleteTrigger,
                     onTestFlashlight = ::testFlashlight,
                     onUnderstand = { sendServiceAction(WakeWordForegroundService.ACTION_UNDERSTAND) },
                     onCancelPending = { sendServiceAction(WakeWordForegroundService.ACTION_CANCEL_PENDING) },
@@ -239,6 +263,31 @@ class MainActivity : ComponentActivity() {
         else startService(intent)
     }
 
+    private fun activeKwsDirectory(): java.io.File = settings.read().activeKwsDirectory?.let { java.io.File(it) }
+        ?: KwsAssetInstaller(this).installBundled()
+
+    private fun saveTrigger(trigger: Trigger) {
+        try {
+            triggerRepository.save(trigger, activeKwsDirectory())
+            triggerConfigs.value = triggerRepository.all()
+            if (ListenerStateStore.state.value.isRunning) sendServiceAction(WakeWordForegroundService.ACTION_RELOAD_KEYWORDS)
+            notice.value = "Trigger saved and live keywords reloaded."
+        } catch (error: Exception) {
+            notice.value = error.message ?: "Could not save trigger"
+        }
+    }
+
+    private fun deleteTrigger(trigger: Trigger) {
+        try {
+            triggerRepository.delete(trigger.id, activeKwsDirectory())
+            triggerConfigs.value = triggerRepository.all()
+            if (ListenerStateStore.state.value.isRunning) sendServiceAction(WakeWordForegroundService.ACTION_RELOAD_KEYWORDS)
+            notice.value = "Trigger deleted and live keywords reloaded."
+        } catch (error: Exception) {
+            notice.value = error.message ?: "Could not delete trigger"
+        }
+    }
+
     private fun updateThreshold(value: Float) {
         settings.update { it.copy(threshold = value) }
         if (ListenerStateStore.state.value.isRunning) {
@@ -325,10 +374,14 @@ private fun JarvisApp(
     listener: ListenerUiState,
     selection: EngineSelection,
     files: List<ModelFileItem>,
+    triggers: List<Trigger>,
+    tokensFile: java.io.File,
     isBusy: Boolean,
     snackbar: SnackbarHostState,
     onToggleListener: () -> Unit,
     onThreshold: (Float) -> Unit,
+    onSaveTrigger: (Trigger) -> Unit,
+    onDeleteTrigger: (Trigger) -> Unit,
     onTestFlashlight: () -> Unit,
     onUnderstand: () -> Unit,
     onCancelPending: () -> Unit,
@@ -378,8 +431,8 @@ private fun JarvisApp(
             }
             HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
                 if (page == 0) VoicePage(
-                    listener, selection, onToggleListener, onThreshold, onTestFlashlight,
-                    onUnderstand, onCancelPending,
+                    listener, selection, triggers, tokensFile, onToggleListener, onThreshold,
+                    onSaveTrigger, onDeleteTrigger, onTestFlashlight, onUnderstand, onCancelPending,
                 ) else ModelsPage(
                     selection, files, isBusy, onEngineSelection, onSelectFolder,
                     onPullFile, onActivate, onUseBundled, onBridgeChange,
@@ -393,8 +446,12 @@ private fun JarvisApp(
 private fun VoicePage(
     listener: ListenerUiState,
     selection: EngineSelection,
+    triggers: List<Trigger>,
+    tokensFile: java.io.File,
     onToggleListener: () -> Unit,
     onThreshold: (Float) -> Unit,
+    onSaveTrigger: (Trigger) -> Unit,
+    onDeleteTrigger: (Trigger) -> Unit,
     onTestFlashlight: () -> Unit,
     onUnderstand: () -> Unit,
     onCancelPending: () -> Unit,
@@ -436,13 +493,41 @@ private fun VoicePage(
             }
         }
         item {
+            var editing by remember { mutableStateOf<Trigger?>(null) }
+            var showEditor by remember { mutableStateOf(false) }
             Panel {
-                SectionTitle("Active triggers")
-                WakeTrigger.entries.forEachIndexed { index, trigger ->
-                    TriggerRow(trigger, listener.lastTrigger == trigger, listener.lastTriggerAtMs)
-                    if (index < WakeTrigger.entries.lastIndex) Divider(Modifier.padding(vertical = 10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    SectionTitle("Active triggers")
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = {
+                        val id = TriggerConfigRepository.newId()
+                        editing = Trigger(id, "", "CUSTOM_${id.take(8).uppercase()}", 1.5f, 0f,
+                            AssignedAction(ActionType.OPEN_ASSISTANT))
+                        showEditor = true
+                    }) { Text("+ Add Trigger") }
+                }
+                triggers.forEachIndexed { index, trigger ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(trigger.phrase, fontWeight = FontWeight.SemiBold)
+                            Text("${trigger.action.type.name.replace('_', ' ')} · ${trigger.sensitivity.name}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        TextButton(onClick = { editing = trigger; showEditor = true }) { Text("✎") }
+                        TextButton(onClick = { onDeleteTrigger(trigger) }) { Text("🗑") }
+                    }
+                    if (listener.lastTriggerId == trigger.label) {
+                        Text("Triggered · ${DateFormat.getTimeInstance(DateFormat.MEDIUM).format(Date(listener.lastTriggerAtMs))}",
+                            color = MaterialTheme.colorScheme.secondary)
+                    }
+                    if (index != triggers.lastIndex) Divider(Modifier.padding(vertical = 6.dp))
                 }
             }
+            if (showEditor && editing != null) TriggerEditorDialog(
+                original = editing!!, tokensFile = tokensFile,
+                onDismiss = { showEditor = false }, onSave = { onSaveTrigger(it); showEditor = false },
+            )
         }
         if (listener.pendingAction != null) {
             item {
@@ -516,6 +601,88 @@ private fun StatusCard(listener: ListenerUiState) {
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TriggerEditorDialog(
+    original: Trigger,
+    tokensFile: java.io.File,
+    onDismiss: () -> Unit,
+    onSave: (Trigger) -> Unit,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var phrase by remember(original.id) { mutableStateOf(original.phrase) }
+    var actionType by remember(original.id) { mutableStateOf(original.action.type) }
+    var deviceAction by remember(original.id) { mutableStateOf(original.action.deviceAction ?: DeviceAction.FLASHLIGHT_TOGGLE) }
+    var packageName by remember(original.id) { mutableStateOf(original.action.packageName.orEmpty()) }
+    var sensitivity by remember(original.id) { mutableStateOf(original.sensitivity) }
+    var menu by remember { mutableStateOf("") }
+    val result = remember(phrase, tokensFile) { BpeKeywordEncoder(tokensFile).encode(phrase) }
+    val launchableApps = remember {
+        val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        context.packageManager.queryIntentActivities(query, 0).mapNotNull { info ->
+            val app = info.activityInfo.applicationInfo
+            val launch = context.packageManager.getLaunchIntentForPackage(app.packageName)
+            if (launch == null) null else app.loadLabel(context.packageManager).toString() to app.packageName
+        }.distinctBy { it.second }.sortedBy { it.first.lowercase() }
+    }
+    @Composable fun optionMenu(id: String, label: String, value: String, choices: List<Pair<String, String>>, selected: (String) -> Unit) {
+        ExposedDropdownMenuBox(expanded = menu == id, onExpandedChange = { menu = if (menu == id) "" else id }) {
+            OutlinedTextField(value = value, onValueChange = {}, readOnly = true, label = { Text(label) },
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(menu == id) }, modifier = Modifier.menuAnchor().fillMaxWidth())
+            ExposedDropdownMenu(expanded = menu == id, onDismissRequest = { menu = "" }) {
+                choices.forEach { (choice, title) -> DropdownMenuItem(text = { Text(title) }, onClick = { selected(choice); menu = "" }) }
+            }
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (original.phrase.isBlank()) "Add trigger" else "Edit trigger") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(value = phrase, onValueChange = { phrase = it }, label = { Text("Wake phrase") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Text(if (result.isValid) "BPE: ${result.tokens.joinToString(" · ")}" else result.error.orEmpty(),
+                    color = if (result.isValid) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall)
+                optionMenu("action", "Assigned action", actionLabel(actionType), ActionType.entries.map { it.name to actionLabel(it) }) {
+                    actionType = ActionType.valueOf(it)
+                }
+                if (actionType == ActionType.OFFLINE_DEVICE_ACTION) {
+                    optionMenu("device", "Device action", deviceAction.name.replace('_', ' '), DeviceAction.entries.map { it.name to it.name.replace('_', ' ') }) {
+                        deviceAction = DeviceAction.valueOf(it)
+                    }
+                }
+                if (actionType == ActionType.LAUNCH_APP) {
+                    optionMenu("app", "Installed app", launchableApps.firstOrNull { it.second == packageName }?.first ?: "Choose app",
+                        launchableApps.map { it.second to it.first }) { packageName = it }
+                }
+                optionMenu("sensitivity", "Per-trigger sensitivity", sensitivity.name.replace('_', ' '), Sensitivity.entries.map { it.name to when(it) { Sensitivity.HIGH -> "High / Far-Field"; Sensitivity.STRICT -> "Strict"; else -> "Normal" } }) {
+                    sensitivity = Sensitivity.valueOf(it)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = result.isValid && (actionType != ActionType.LAUNCH_APP || packageName.isNotBlank()), onClick = {
+                val preset = sensitivity
+                val label = if (original.phrase.isNotBlank()) original.label else original.label
+                onSave(original.copy(phrase = phrase.trim(), label = label,
+                    boost = if (original.phrase.isNotBlank() && sensitivity == original.sensitivity) original.boost else preset.boost,
+                    thresholdOffset = if (original.phrase.isNotBlank() && sensitivity == original.sensitivity) original.thresholdOffset else preset.thresholdOffset,
+                    action = AssignedAction(actionType, if (actionType == ActionType.OFFLINE_DEVICE_ACTION) deviceAction else null,
+                        if (actionType == ActionType.LAUNCH_APP) packageName else null), sensitivity = sensitivity))
+            }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+private fun actionLabel(action: ActionType): String = when (action) {
+    ActionType.OPEN_ASSISTANT -> "Open Google Assistant / Gemini"
+    ActionType.OFFLINE_DEVICE_ACTION -> "Offline device action…"
+    ActionType.LAUNCH_APP -> "Launch installed app…"
+    ActionType.CAPTURE_OFFLINE_COMMAND -> "Capture offline voice command"
+    ActionType.CONFIRM_OR_STOP -> "Confirm / Stop"
 }
 
 @Composable

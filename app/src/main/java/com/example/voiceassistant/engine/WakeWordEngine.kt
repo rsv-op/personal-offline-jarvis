@@ -14,5 +14,8 @@ interface WakeWordEngine {
     /** Applies a new global keyword threshold without an APK rebuild. */
     fun updateThreshold(threshold: Float)
 
+    /** Reloads the current keyword file while preserving the caller's microphone capture. */
+    fun reloadKeywords() = Unit
+
     fun release()
 }

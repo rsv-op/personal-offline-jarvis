@@ -6,6 +6,11 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.AudioManager
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -46,6 +51,13 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
     @Volatile private var captureRequested = false
     private var captureJob: Job? = null
     private var handoffJob: Job? = null
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    @Volatile private var routeCallbackRegistered = false
+    @Volatile private var agcGain = 1f
+    private val routeCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = restartForRouteChange()
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = restartForRouteChange()
+    }
 
     suspend fun start() = lifecycleMutex.withLock {
         captureRequested = true
@@ -57,6 +69,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
         captureRequested = false
         handoffJob?.cancel()
         handoffJob = null
+        unregisterRouteCallback()
         stopRecorderLocked()
         _levelDb.value = -60f
     }
@@ -69,6 +82,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
         require(durationMs > 0) { "Handoff duration must be positive" }
         lifecycleMutex.withLock {
             handoffJob?.cancel()
+            unregisterRouteCallback()
             stopRecorderLocked()
             handoffJob = scope.launch {
                 delay(durationMs)
@@ -86,7 +100,9 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
             PackageManager.PERMISSION_GRANTED
         ) throw SecurityException("Microphone permission is required for offline wake-word listening")
 
+        registerRouteCallback()
         rollingBuffer.clear()
+        agcGain = 1f
         stats.framesDelivered = 0
         stats.framesReadZero = 0
         stats.readErrors = 0
@@ -110,7 +126,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
                         val latency = (System.nanoTime() - readStartNanos) / 1_000L
                         stats.lastReadLatencyMicros = latency
                         if (count > 0) {
-                            val copy = frame.copyOf(count)
+                            val copy = normalizeAgc(frame, count)
                             stats.framesDelivered++
                             stats.totalReadLatencyMicros += latency
                             rollingBuffer.append(copy)
@@ -135,6 +151,52 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
             recorder = null
             audioRecord.release()
             throw error
+        }
+    }
+
+    private fun normalizeAgc(frame: ShortArray, count: Int): ShortArray {
+        if (count <= 0) return ShortArray(0)
+        var sumSquares = 0.0
+        var peak = 0
+        for (i in 0 until count) {
+            val sample = frame[i].toInt()
+            sumSquares += sample.toDouble() * sample
+            peak = maxOf(peak, kotlin.math.abs(sample))
+        }
+        val rms = kotlin.math.sqrt(sumSquares / count).toFloat()
+        val targetRms = 32767f * 0.12589254f // -18 dBFS
+        val desiredGain = if (rms < 1f) 1f else (targetRms / rms).coerceIn(0.25f, 12f)
+        val smoothing = if (desiredGain < agcGain) 0.35f else 0.08f
+        agcGain += (desiredGain - agcGain) * smoothing
+        val peakGain = if (peak == 0) agcGain else minOf(agcGain, 32000f / peak)
+        return ShortArray(count) { i -> (frame[i] * peakGain).toInt().coerceIn(-32768, 32767).toShort() }
+    }
+
+    private fun registerRouteCallback() {
+        if (!routeCallbackRegistered) {
+            runCatching { audioManager.registerAudioDeviceCallback(routeCallback, Handler(Looper.getMainLooper())) }
+                .onSuccess { routeCallbackRegistered = true }
+                .onFailure { _errors.tryEmit(it) }
+        }
+    }
+
+    private fun unregisterRouteCallback() {
+        if (routeCallbackRegistered) {
+            runCatching { audioManager.unregisterAudioDeviceCallback(routeCallback) }
+            routeCallbackRegistered = false
+        }
+    }
+
+    private fun restartForRouteChange() {
+        scope.launch {
+            lifecycleMutex.withLock {
+                if (captureRequested && recorder != null && handoffJob?.isActive != true) {
+                    runCatching {
+                        stopRecorderLocked()
+                        startRecorderLocked()
+                    }.onFailure { _errors.emit(it) }
+                }
+            }
         }
     }
 
@@ -202,6 +264,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
 
     fun close() {
         captureRequested = false
+        unregisterRouteCallback()
         handoffJob?.cancel()
         captureJob?.cancel()
         recorder?.let { active ->
