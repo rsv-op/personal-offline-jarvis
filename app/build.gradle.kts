@@ -1,5 +1,7 @@
 import org.gradle.api.Task
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.api.tasks.Copy
+import org.gradle.api.tasks.testing.Test
 import java.net.URL
 
 plugins {
@@ -15,6 +17,21 @@ val enableWhisperCpp = providers.gradleProperty("enableWhisperCpp")
     .map(String::toBoolean)
     .orElse(true)
     .get()
+
+val robolectricSdk = configurations.create("robolectricSdk") {
+    isCanBeResolved = true
+    isCanBeConsumed = false
+}
+val robolectricDepsDir = layout.buildDirectory.dir("robolectric-deps")
+val prepareRobolectricDeps = tasks.register<Copy>("prepareRobolectricDeps") {
+    from(robolectricSdk)
+    into(robolectricDepsDir)
+    outputs.dir(robolectricDepsDir)
+}
+
+tasks.withType<Test>().configureEach {
+    dependsOn(prepareRobolectricDeps)
+}
 
 android {
     namespace = "com.example.voiceassistant"
@@ -90,7 +107,13 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    testOptions { unitTests.isIncludeAndroidResources = true }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            systemProperty("robolectric.offline", "true")
+            systemProperty("robolectric.dependency.dir", robolectricDepsDir.get().asFile.absolutePath)
+        }
+    }
     lint { abortOnError = false }
 }
 
@@ -233,6 +256,7 @@ dependencies {
     testImplementation("org.mockito:mockito-core:5.5.0")
     testImplementation("org.mockito.kotlin:mockito-kotlin:5.1.0")
     testImplementation("org.robolectric:robolectric:4.11.1")
+    add(robolectricSdk.name, "org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
     testImplementation("androidx.test:core:1.5.0")
     testImplementation("androidx.test.ext:junit:1.1.5")
     testImplementation("androidx.compose.ui:ui-test-junit4")
