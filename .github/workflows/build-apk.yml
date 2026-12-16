@@ -84,7 +84,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/build/robolectric-deps
-          key: robolectric-deps-sdk34-v1
+          key: robolectric-deps-sdk34-i4-v1
 
       - name: Unit test and assemble offline APKs
         shell: bash
