@@ -10,6 +10,10 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        maven {
+            url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+            content { includeGroup("org.robolectric") }
+        }
         mavenCentral()
         // jitpack.io for the pre-built sherpa-onnx AAR. The sherpa-onnx
         // GitHub project publishes native AARs with each release; jitpack

@@ -1,5 +1,9 @@
 name: Build and sign offline JARVIS APK
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
   pull_request:
@@ -7,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
 
 env:
   KWS_MODEL: sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01
@@ -75,11 +80,29 @@ jobs:
             app/src/main/assets/kws/keywords_raw.txt \
             app/src/main/assets/kws/keywords.txt
 
+      - name: Cache Robolectric SDK 34 framework JAR
+        uses: actions/cache@v4
+        with:
+          path: app/build/robolectric-deps
+          key: robolectric-deps-sdk34-i4-v1
+
       - name: Unit test and assemble offline APKs
         shell: bash
         run: |
           set -o pipefail
           gradle -PenableWhisperCpp=true testOfflineDebugUnitTest assembleOfflineDebug assembleOfflineRelease --stacktrace --no-daemon 2>&1 | tee gradle-build.log
+
+      - name: Post Gradle failure digest to the PR
+        if: failure()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 .github/scripts/gradle-failure-digest.py gradle-build.log /tmp/gradle-failure-summary.md
+          if [ -n "$PR_NUMBER" ] && [ -s /tmp/gradle-failure-summary.md ]; then
+            gh pr comment "$PR_NUMBER" --body-file /tmp/gradle-failure-summary.md
+          fi
 
       - name: Upload Gradle build log
         if: always()
