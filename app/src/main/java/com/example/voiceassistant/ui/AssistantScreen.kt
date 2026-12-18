@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -216,11 +218,18 @@ fun AssistantScreen(
                 .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            HereticOrb(
-                uiState = uiState,
-                onClick = onManualWake,
-                onLongPress = onLongPress
-            )
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+                val orbContainer = minOf(maxWidth * 0.96f, screenHeight * 0.46f, 380.dp)
+                HereticOrb(
+                    uiState = uiState,
+                    onClick = onManualWake,
+                    onLongPress = onLongPress,
+                    size = orbContainer,
+                    modifier = Modifier.align(Alignment.Center),
+                    levelDb = levelDb,
+                )
+            }
 
             // Heretic title with a soft cyan glow. We stack three Texts in
             // a Box so they overlap at the same position; the back layers
@@ -256,14 +265,6 @@ fun AssistantScreen(
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
             )
-
-            Spacer(modifier = Modifier.height(12.dp))
-            // The waveform reads the same audio level the diagnose screen
-            // shows, so the user sees a live signal when they are holding the
-            // orb and a flat line when they are not. When capturing is not
-            // active the level sits at -60 dB and the wave collapses to a
-            // thin line, which is the right "idle" presentation.
-            HereticWaveform(levelDb = levelDb, modifier = Modifier.fillMaxWidth())
 
             Spacer(modifier = Modifier.height(12.dp))
             Text(
