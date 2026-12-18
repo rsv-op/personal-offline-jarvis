@@ -24,14 +24,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -51,51 +49,25 @@ import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
-/** A deliberate hold opens diagnostics; ordinary holds still act as taps. */
 private const val ORB_LONG_PRESS_THRESHOLD_MS = 3_000L
-private const val BODY_VISIBILITY = 0.72f
+private const val MEMBRANE_LAYERS = 14
 
-private val ORB_BODY_COLORS = listOf(
-    OrbMintHighlight,
-    OrbMintBody,
-    OrbTealMid,
-    OrbDeepEdge,
-)
-private val ORB_MEMBRANE_PALETTES = listOf(
-    listOf(OrbMintHighlight.copy(alpha = 0.035f), OrbMintBody.copy(alpha = 0.018f), Color.Transparent),
-    listOf(OrbMintHighlight.copy(alpha = 0.060f), OrbMintBody.copy(alpha = 0.030f), Color.Transparent),
-    listOf(OrbMintHighlight.copy(alpha = 0.090f), OrbMintBody.copy(alpha = 0.045f), Color.Transparent),
-)
-private val ORB_MEMBRANE_RADII = floatArrayOf(1.085f, 1.050f, 1.020f)
-private val ORB_REFRACTION_COLORS = listOf(
-    OrbMintHighlight.copy(alpha = 0.24f),
-    OrbMintHighlight.copy(alpha = 0.12f),
-    Color.Transparent,
-)
-private val ORB_CYAN_VOLUME_COLORS = listOf(
-    OrbVolumeCyan.copy(alpha = 0.18f),
-    OrbVolumeCyan.copy(alpha = 0.08f),
-    Color.Transparent,
-)
-private val ORB_MINT_VOLUME_COLORS = listOf(
-    OrbMintHighlight.copy(alpha = 0.16f),
-    OrbMintBody.copy(alpha = 0.06f),
-    Color.Transparent,
-)
-private val ORB_ABSORPTION_COLORS = listOf(
-    OrbDeepEdge.copy(alpha = 0.23f),
-    OrbDeepEdge.copy(alpha = 0.10f),
-    Color.Transparent,
-)
-private val ORB_CONTACT_SHADOW_COLORS = listOf(
-    Color.Black.copy(alpha = 0.22f),
-    Color.Black.copy(alpha = 0.06f),
-    Color.Transparent,
+private val MEMBRANE_CYAN = Color(0xFF22D3EE)
+private val MEMBRANE_MINT = Color(0xFF6EE7B7)
+private val CORE_HIGHLIGHT = Color(0xFFC4FFE5)
+private val CORE_MINT = Color(0xFF6EE7B7)
+private val CORE_TEAL = Color(0xFF19907C)
+private val CORE_DEEP_TRANSPARENT = Color(0x00083733)
+private val VOLUME_COLORS = arrayOf(
+    Color(0x55A7F3D0),
+    Color(0x442DD4BF),
+    Color(0x3D67E8F9),
+    Color(0x4A0F766E),
 )
 
 /**
- * Large, continuously living ferrofluid orb. It consumes only the existing dBFS level;
- * all microphone ownership and lifecycle remain in AudioCaptureSource.
+ * Large voice-reactive ferrofluid orb. The only audio input is the existing dBFS value;
+ * microphone ownership and lifecycle remain in AudioCaptureSource.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -109,12 +81,12 @@ fun HereticOrb(
 ) {
     val motion = remember { VoiceOrbMotion() }
     val geometry = remember { VoiceBlobGeometry() }
-    val path = remember { Path() }
-    val bodyLayerPaint = remember { Paint().apply { alpha = BODY_VISIBILITY } }
-    val frameTick = remember { mutableLongStateOf(0L) }
+    val bodyPath = remember { Path() }
+    val membranePath = remember { Path() }
+    val bodyLayerPaint = remember { Paint() }
+    var frameTick by remember { mutableLongStateOf(0L) }
 
-    // Observe the system animator-duration scale so changes made while the app is open also
-    // stop/restart the draw loop. This works on API 26–30 and does not require RenderEffect.
+    motion.targetDb = levelDb
     val context = LocalContext.current
     var reducedMotion by remember { mutableStateOf(!ValueAnimator.areAnimatorsEnabled()) }
     DisposableEffect(context) {
@@ -131,29 +103,33 @@ fun HereticOrb(
         )
         onDispose { resolver.unregisterContentObserver(observer) }
     }
+
     val listening = uiState is AssistantUiState.Listening
     val responding = uiState is AssistantUiState.Speaking
-
-    LaunchedEffect(levelDb) {
-        motion.targetDb = levelDb
-    }
     LaunchedEffect(listening, responding, reducedMotion) {
         if (reducedMotion) {
             motion.update(
-                deltaNanos = 0L,
+                deltaNanos = 16_666_667L,
                 listening = listening,
                 responding = responding,
-                reducedMotion = true,
+                reduced = true,
             )
-            frameTick.longValue += 1L
-        } else {
-            var previousFrameNanos = 0L
-            while (true) {
-                val frameNanos = withFrameNanos { it }
-                val deltaNanos = if (previousFrameNanos == 0L) 0L else frameNanos - previousFrameNanos
-                motion.update(deltaNanos, listening, responding, reducedMotion = false)
-                previousFrameNanos = frameNanos
-                frameTick.longValue = frameNanos
+            frameTick++
+            return@LaunchedEffect
+        }
+
+        var lastNanos = 0L
+        while (true) {
+            withFrameNanos { now ->
+                val delta = if (lastNanos == 0L) 16_666_667L else now - lastNanos
+                lastNanos = now
+                motion.update(
+                    deltaNanos = delta,
+                    listening = listening,
+                    responding = responding,
+                    reduced = false,
+                )
+                frameTick = now
             }
         }
     }
@@ -171,8 +147,7 @@ fun HereticOrb(
     Box(
         modifier = modifier
             .size(size)
-            // No circular clip: the changing silhouette and soft membrane must remain free.
-            // The hit target is still the full square orb box.
+            // The full square remains the hit target; the organic drawing is not circle-clipped.
             .pointerInput(Unit) {
                 coroutineScope {
                     awaitEachGesture {
@@ -186,8 +161,7 @@ fun HereticOrb(
                         }
                         while (true) {
                             val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id }
-                                ?: break
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (change.changedToUp()) {
                                 longPressJob.cancel()
                                 if (!longPressFired) onClick()
@@ -213,161 +187,114 @@ fun HereticOrb(
         contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.size(size)) {
-            // Reading the frame marker here invalidates this draw node only, not AssistantScreen.
-            if (frameTick.longValue < 0L) return@Canvas
-            drawVoiceReactiveOrb(
-                motion = motion,
-                geometry = geometry,
-                path = path,
-                bodyLayerPaint = bodyLayerPaint,
-            )
-        }
-    }
-}
+            // Snapshot reads here invalidate only Canvas drawing, not the full AssistantScreen.
+            val activeTick = frameTick
+            if (activeTick == Long.MIN_VALUE) return@Canvas
 
-private fun DrawScope.drawVoiceReactiveOrb(
-    motion: VoiceOrbMotion,
-    geometry: VoiceBlobGeometry,
-    path: Path,
-    bodyLayerPaint: Paint,
-) {
-    val minimumDimension = min(size.width, size.height)
-    if (minimumDimension <= 0f) return
+            val minDim = min(size.width, size.height)
+            val idleWeight = if (listening || responding) 0.2f else 1f
+            val idleBreath = 1f + sin(motion.elapsed * 0.72f) * 0.018f * idleWeight
+            val radius = minDim * OrbTuning.SIZE *
+                (0.24f + motion.energy * 0.07f + motion.kick * 0.01f) * idleBreath
+            val cx = size.width * 0.5f + sin(motion.elapsed * 0.41f) * minDim * 0.012f * idleWeight
+            val cy = size.height * 0.5f + cos(motion.elapsed * 0.33f) * minDim * 0.010f * idleWeight
 
-    val energy = motion.energy
-    val baseRadius = minimumDimension * (0.365f + energy * 0.065f)
-    val radius = baseRadius * (1f + motion.breathingFraction)
-    val screenCenter = Offset(size.width / 2f, size.height / 2f)
-    val centerX = screenCenter.x + motion.centerWobbleXFraction * minimumDimension
-    val centerY = screenCenter.y + motion.centerWobbleYFraction * minimumDimension
-
-    // A soft contact shadow and upper-left material glow stay fixed in screen space.
-    val shadowCenter = Offset(screenCenter.x, screenCenter.y + radius * 0.68f)
-    val shadowRadius = radius * 0.82f
-    drawOval(
-        brush = Brush.radialGradient(
-            colors = ORB_CONTACT_SHADOW_COLORS,
-            center = shadowCenter,
-            radius = shadowRadius,
-        ),
-        topLeft = Offset(shadowCenter.x - shadowRadius, shadowCenter.y - shadowRadius * 0.20f),
-        size = Size(shadowRadius * 2f, shadowRadius * 0.40f),
-    )
-
-    val lightCenter = Offset(screenCenter.x - radius * 0.27f, screenCenter.y - radius * 0.38f)
-    for (index in ORB_MEMBRANE_PALETTES.indices) {
-        geometry.updatePath(
-            path = path,
-            cx = centerX,
-            cy = centerY,
-            radius = radius * ORB_MEMBRANE_RADII[index],
-            motion = motion,
-            layer = index - 1,
-        )
-        drawPath(
-            path = path,
-            brush = Brush.radialGradient(
-                colors = ORB_MEMBRANE_PALETTES[index],
-                center = lightCenter,
-                radius = radius * 1.55f,
-            ),
-        )
-    }
-
-    geometry.updatePath(path, centerX, centerY, radius, motion)
-    val layerMargin = minimumDimension * 0.16f
-    drawIntoCanvas { canvas ->
-        canvas.saveLayer(
-            Rect(
-                left = -layerMargin,
-                top = -layerMargin,
-                right = size.width + layerMargin,
-                bottom = size.height + layerMargin,
-            ),
-            bodyLayerPaint,
-        )
-        try {
-            // The base fill is opaque inside the path; saveLayer applies the same 72% opacity
-            // to the body and every internal volume, preserving transmission through the core.
-            drawPath(
-                path = path,
-                brush = Brush.radialGradient(
-                    colors = ORB_BODY_COLORS,
-                    center = lightCenter,
-                    radius = radius * 1.60f,
-                ),
-            )
-
-            // Four broad, low-alpha radial volumes turn with the fluid. Their hues stay fixed;
-            // microphone energy changes only their position/size and the body geometry.
-            clipPath(path) {
-                val cosine = cos(motion.rotation)
-                val sine = sin(motion.rotation)
-                drawOrbVolume(
-                    centerX, centerY, radius, cosine, sine,
-                    -0.27f - energy * 0.04f, -0.22f, 0.40f, energy, ORB_CYAN_VOLUME_COLORS,
-                )
-                drawOrbVolume(
-                    centerX, centerY, radius, cosine, sine,
-                    0.29f, -0.10f - energy * 0.035f, 0.43f, energy, ORB_MINT_VOLUME_COLORS,
-                )
-                drawOrbVolume(
-                    centerX, centerY, radius, cosine, sine,
-                    -0.08f, 0.29f + energy * 0.025f, 0.45f, energy, ORB_CYAN_VOLUME_COLORS,
-                )
-                drawOrbVolume(
-                    centerX, centerY, radius, cosine, sine,
-                    0.18f + energy * 0.035f, 0.22f, 0.34f, energy, ORB_MINT_VOLUME_COLORS,
-                )
-
-                // Broad screen-space refraction and lower-right absorption provide depth without
-                // strokes, filaments, sharp highlights, or an API-31-only blur effect.
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = ORB_REFRACTION_COLORS,
-                        center = lightCenter,
-                        radius = radius * 0.78f,
-                    ),
-                    center = lightCenter,
-                    radius = radius * 0.78f,
-                )
-                val absorptionCenter = Offset(screenCenter.x + radius * 0.24f, screenCenter.y + radius * 0.25f)
-                drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = ORB_ABSORPTION_COLORS,
-                        center = absorptionCenter,
-                        radius = radius * 0.90f,
-                    ),
-                    center = absorptionCenter,
-                    radius = radius * 0.90f,
-                )
+            // 14 soft membrane layers are drawn outside the body saveLayer.
+            val membraneGain = (OrbTuning.BODY_ALPHA * OrbTuning.SOFT).coerceAtMost(1f)
+            for (k in 0 until MEMBRANE_LAYERS) {
+                val scale = 1.14f - k * 0.03f
+                val layer = k * 0.05f
+                val color = if (k < 7) {
+                    MEMBRANE_CYAN.copy(alpha = 0.045f * membraneGain)
+                } else {
+                    MEMBRANE_MINT.copy(alpha = 0.06f * membraneGain)
+                }
+                geometry.updatePath(membranePath, cx, cy, radius * scale, motion, layer = layer)
+                drawPath(path = membranePath, color = color)
             }
-        } finally {
-            canvas.restore()
+
+            // One group-opacity layer keeps the body and its four volumes at 72% visibility.
+            val layerExtent = minDim * 0.7f
+            val layerBounds = Rect(
+                left = cx - layerExtent,
+                top = cy - layerExtent,
+                right = cx + layerExtent,
+                bottom = cy + layerExtent,
+            )
+            bodyLayerPaint.alpha = OrbTuning.BODY_ALPHA
+            geometry.updatePath(bodyPath, cx, cy, radius, motion, layer = 0f)
+
+            val canvas = drawContext.canvas
+            canvas.saveLayer(layerBounds, bodyLayerPaint)
+            try {
+                val bodyBrush = Brush.radialGradient(
+                    0.00f to CORE_HIGHLIGHT,
+                    0.34f to CORE_MINT,
+                    0.70f to CORE_TEAL,
+                    1.00f to CORE_DEEP_TRANSPARENT,
+                    center = Offset(cx, cy),
+                    radius = radius * 1.18f,
+                )
+                drawPath(path = bodyPath, brush = bodyBrush)
+
+                clipPath(path = bodyPath) {
+                    drawInternalVolumes(cx, cy, radius, motion)
+
+                    // Fixed upper-left highlight and lower-right absorption do not rotate.
+                    val highlightCenter = Offset(cx - radius * 0.34f, cy - radius * 0.34f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.00f to Color(0x88E6FFF5),
+                            0.55f to Color(0x286EE7B7),
+                            1.00f to Color.Transparent,
+                            center = highlightCenter,
+                            radius = radius * 0.72f,
+                        ),
+                        radius = radius * 0.72f,
+                        center = highlightCenter,
+                    )
+
+                    val shadowCenter = Offset(cx + radius * 0.36f, cy + radius * 0.38f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.00f to Color(0x99041E1C),
+                            0.60f to Color(0x44083733),
+                            1.00f to Color.Transparent,
+                            center = shadowCenter,
+                            radius = radius * 0.85f,
+                        ),
+                        radius = radius * 0.85f,
+                        center = shadowCenter,
+                    )
+                }
+            } finally {
+                canvas.restore()
+            }
         }
     }
 }
 
-private fun DrawScope.drawOrbVolume(
-    centerX: Float,
-    centerY: Float,
+private fun DrawScope.drawInternalVolumes(
+    cx: Float,
+    cy: Float,
     radius: Float,
-    cosine: Float,
-    sine: Float,
-    localX: Float,
-    localY: Float,
-    radiusFraction: Float,
-    energy: Float,
-    colors: List<Color>,
+    m: VoiceOrbMotion,
 ) {
-    val volumeCenter = Offset(
-        x = centerX + (localX * cosine - localY * sine) * radius,
-        y = centerY + (localX * sine + localY * cosine) * radius,
-    )
-    val volumeRadius = radius * (radiusFraction + energy * 0.025f)
-    drawCircle(
-        brush = Brush.radialGradient(colors = colors, center = volumeCenter, radius = volumeRadius),
-        center = volumeCenter,
-        radius = volumeRadius,
-    )
+    val drift = 0.24f + m.energy * 0.14f
+    for (i in 0 until 4) {
+        val baseAngle = i * 1.5707964f + m.rotation * 0.65f + m.phase * (0.35f + i * 0.08f)
+        val dist = radius * drift * (0.85f + sin(m.elapsed * (0.5f + i * 0.11f)) * 0.25f)
+        val center = Offset(cx + cos(baseAngle) * dist, cy + sin(baseAngle) * dist)
+        val volumeRadius = radius * (0.48f + (i % 2) * 0.10f + m.energy * 0.08f)
+        drawCircle(
+            brush = Brush.radialGradient(
+                0.00f to VOLUME_COLORS[i],
+                1.00f to Color.Transparent,
+                center = center,
+                radius = volumeRadius,
+            ),
+            radius = volumeRadius,
+            center = center,
+        )
+    }
 }
