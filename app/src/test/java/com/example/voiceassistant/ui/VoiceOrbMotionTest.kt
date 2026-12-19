@@ -1,8 +1,6 @@
 package com.example.voiceassistant.ui
 
-import android.graphics.PathMeasure
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.asAndroidPath
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sqrt
@@ -117,14 +115,14 @@ class VoiceOrbMotionTest {
     }
 
     @Test
-    fun `geometry creates closed finite smooth paths at idle and peak input`() {
+    fun `geometry closes finite smooth paths at idle and peak input`() {
         val geometry = VoiceBlobGeometry()
         val motion = VoiceOrbMotion().apply { targetDb = -12f }
-        val path = Path()
+        val path = CloseTrackingPath()
 
         geometry.updatePath(path, cx = 150f, cy = 150f, radius = 60f, m = motion)
         assertFalse(path.isEmpty)
-        assertTrue(PathMeasure(path.asAndroidPath(), false).isClosed)
+        assertEquals(1, path.closeCalls)
         assertFiniteAndBounded(geometry.copyPointsForTest(), cx = 150f, cy = 150f, maxRadius = 100f)
 
         repeat(20) {
@@ -132,9 +130,10 @@ class VoiceOrbMotionTest {
         }
         geometry.updatePath(path, cx = 150f, cy = 150f, radius = 80f, m = motion, layer = 0.65f)
         assertFalse(path.isEmpty)
-        assertTrue(path.getBounds().width > 80f)
-        assertTrue(PathMeasure(path.asAndroidPath(), false).isClosed)
-        assertFiniteAndBounded(geometry.copyPointsForTest(), cx = 150f, cy = 150f, maxRadius = 160f)
+        assertEquals(2, path.closeCalls)
+        val peakPoints = geometry.copyPointsForTest()
+        assertTrue("Expected peak geometry to span beyond its base radius", horizontalSpan(peakPoints) > 80f)
+        assertFiniteAndBounded(peakPoints, cx = 150f, cy = 150f, maxRadius = 160f)
     }
 
     @Test
@@ -152,19 +151,46 @@ class VoiceOrbMotionTest {
         assertFiniteAndBounded(rotated, cx = 100f, cy = 100f, maxRadius = 100f)
     }
 
+    private class CloseTrackingPath(
+        private val delegate: Path = Path(),
+    ) : Path by delegate {
+        var closeCalls = 0
+            private set
+
+        override fun close() {
+            closeCalls++
+            delegate.close()
+        }
+    }
+
+    private fun horizontalSpan(points: FloatArray): Float {
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        for (index in points.indices step 2) {
+            minX = minOf(minX, points[index])
+            maxX = maxOf(maxX, points[index])
+        }
+        return maxX - minX
+    }
+
     private fun assertFiniteAndBounded(points: FloatArray, cx: Float, cy: Float, maxRadius: Float) {
         assertEquals(96 * 2, points.size)
-        assertTrue(points.all { it.isFinite() })
+        assertTrue("Expected all geometry samples to be finite", points.all { it.isFinite() })
         var maxAdjacentDistance = 0f
         for (i in 0 until points.size / 2) {
             val next = (i + 1) % (points.size / 2)
             val dx = points[i * 2] - cx
             val dy = points[i * 2 + 1] - cy
-            assertTrue(sqrt(dx * dx + dy * dy) <= maxRadius)
+            val radialDistance = sqrt(dx * dx + dy * dy)
+            assertTrue("Sample $i exceeded radius $maxRadius: $radialDistance", radialDistance <= maxRadius)
             val adjacentX = points[i * 2] - points[next * 2]
             val adjacentY = points[i * 2 + 1] - points[next * 2 + 1]
             maxAdjacentDistance = maxOf(maxAdjacentDistance, sqrt(adjacentX * adjacentX + adjacentY * adjacentY))
         }
-        assertTrue(maxAdjacentDistance < maxRadius * 0.25f)
+        val maxAllowedSpacing = maxRadius * 0.25f
+        assertTrue(
+            "Adjacent sample spacing $maxAdjacentDistance exceeded $maxAllowedSpacing",
+            maxAdjacentDistance < maxAllowedSpacing,
+        )
     }
 }

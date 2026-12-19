@@ -17,6 +17,7 @@ import com.example.voiceassistant.statemachine.AssistantUiState
 import com.example.voiceassistant.vault.JarvisMemory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,6 +29,12 @@ import org.robolectric.annotation.Config
 class AssistantScreenTest {
     @get:Rule
     val composeTestRule = createComposeRule()
+
+    @Before
+    fun pauseContinuousOrbFrames() {
+        // Keep the live orb animation from continuously advancing Robolectric's idle clock.
+        composeTestRule.mainClock.autoAdvance = false
+    }
 
     @Test
     fun `listening state renders orb and transcript`() {
