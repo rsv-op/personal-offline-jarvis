@@ -191,13 +191,14 @@ fun HereticOrb(
             val activeTick = frameTick
             if (activeTick == Long.MIN_VALUE) return@Canvas
 
-            val minDim = min(size.width, size.height)
+            val canvasSize = this.size
+            val minDim = min(canvasSize.width, canvasSize.height)
             val idleWeight = if (listening || responding) 0.2f else 1f
             val idleBreath = 1f + sin(motion.elapsed * 0.72f) * 0.018f * idleWeight
             val radius = minDim * OrbTuning.SIZE *
                 (0.24f + motion.energy * 0.07f + motion.kick * 0.01f) * idleBreath
-            val cx = size.width * 0.5f + sin(motion.elapsed * 0.41f) * minDim * 0.012f * idleWeight
-            val cy = size.height * 0.5f + cos(motion.elapsed * 0.33f) * minDim * 0.010f * idleWeight
+            val cx = canvasSize.width * 0.5f + sin(motion.elapsed * 0.41f) * minDim * 0.012f * idleWeight
+            val cy = canvasSize.height * 0.5f + cos(motion.elapsed * 0.33f) * minDim * 0.010f * idleWeight
 
             // 14 soft membrane layers are drawn outside the body saveLayer.
             val membraneGain = (OrbTuning.BODY_ALPHA * OrbTuning.SOFT).coerceAtMost(1f)
