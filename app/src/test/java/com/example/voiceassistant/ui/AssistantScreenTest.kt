@@ -1,5 +1,6 @@
 package com.example.voiceassistant.ui
 
+import android.animation.ValueAnimator
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -16,6 +17,7 @@ import com.example.voiceassistant.nlp.NlpProcessor
 import com.example.voiceassistant.statemachine.AssistantUiState
 import com.example.voiceassistant.vault.JarvisMemory
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -23,6 +25,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -31,9 +34,10 @@ class AssistantScreenTest {
     val composeTestRule = createComposeRule()
 
     @Before
-    fun pauseContinuousOrbFrames() {
-        // Keep the live orb animation from continuously advancing Robolectric's idle clock.
-        composeTestRule.mainClock.autoAdvance = false
+    fun enableReducedMotionForRobolectric() {
+        // Exercise the production reduced-motion branch so the live frame loop cannot starve test idling.
+        ReflectionHelpers.setStaticField(ValueAnimator::class.java, "sDurationScale", 0f)
+        assertFalse("Robolectric animator scale should activate reduced motion", ValueAnimator.areAnimatorsEnabled())
     }
 
     @Test
