@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>JARVIS · Fluid Voice Orb</title>
+<meta name="claude:search" content="Interactive prototype of a dark mobile voice-assistant screen with a soft, free-flowing ferrofluid orb that reacts strongly to voice level, with idle, listening and speaking states and simulated or real microphone input.">
+<style>
+:root{--bg:#08110E;--card:#14201B;--line:#24362E;--mint:#6EE7B7;--cy:#67E8F9;--tx:#F2FFF9;--mu:#A9C2B8;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--tx);font-family:Inter,system-ui,sans-serif}
+body{padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+main{max-width:430px;margin:0 auto;padding:18px 20px 32px;display:flex;flex-direction:column;gap:16px}
+h1{font:600 18px ui-monospace,Menlo,monospace;margin:0;letter-spacing:.5px}
+.bd{align-self:flex-start;font-size:12px;color:var(--mint);border:1px solid var(--mint);border-radius:99px;padding:3px 10px}
+.hero{position:relative;width:100%;aspect-ratio:1;max-width:380px;margin:0 auto;touch-action:manipulation}
+canvas{width:100%;height:100%;display:block}
+.st{text-align:center;display:flex;flex-direction:column;gap:6px;align-items:center}
+.chip{font:700 12px ui-monospace,monospace;border-radius:99px;padding:4px 12px;background:#33423C;color:var(--tx)}
+.chip.l{background:var(--mint);color:#04200F}.chip.s{background:var(--cy);color:#04202A}
+.st b{font-size:17px}.mu{color:var(--mu);font-size:13px}
+button{font:inherit;cursor:pointer}
+.btn{min-height:52px;border-radius:99px;border:0;background:var(--mint);color:#04200F;font-weight:600;font-size:16px;width:100%}
+.btn.o{background:transparent;color:var(--mint);border:1.5px solid var(--mint)}
+.seg{display:flex;gap:6px;background:var(--card);border-radius:16px;padding:4px}
+.seg button{flex:1;min-height:48px;border:0;border-radius:12px;background:transparent;color:var(--mu);font-size:14px}
+.seg button[aria-pressed=true]{background:#1E3128;color:var(--mint);font-weight:600}
+.card{background:var(--card);border-radius:24px;padding:16px;display:flex;flex-direction:column;gap:10px}
+.lb{font-size:11px;font-weight:700;letter-spacing:1.2px;color:var(--mint)}
+input[type=range]{width:100%;accent-color:var(--mint);height:32px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding-top:10px;min-height:56px}
+.pill{font-size:11px;border:1px solid var(--line);color:var(--mu);border-radius:99px;padding:3px 9px}
+.pill.a{color:var(--mint);border-color:var(--mint)}
+.tw{display:flex;flex-direction:column;gap:2px}.tw input{margin-bottom:6px}.tb{display:flex;gap:8px}.tb button{flex:1;min-height:48px;border-radius:14px;border:1.5px solid var(--mint);background:transparent;color:var(--mint)}#cfg{font:12px ui-monospace,monospace;color:var(--mu);white-space:pre-wrap;word-break:break-all}</style></head>
+<body><main>
+<h1>JARVIS / OFFLINE KWS</h1><span class="bd">Offline · no INTERNET permission</span>
+<div class="hero"><canvas id="c" aria-label="Voice orb"></canvas></div>
+<div class="st"><span class="chip" id="chip">IDLE</span><b id="msg">Tap the orb to speak</b><span class="mu" id="sub">Idle: soft drift · no recorder running</span></div>
+<button class="btn" id="go">Start Far-Field Listener</button>
+<div class="seg" role="group" aria-label="Preview state">
+<button data-m="idle" aria-pressed="true">Idle</button><button data-m="listen" aria-pressed="false">Listening ↻</button><button data-m="speak" aria-pressed="false">Speaking ↺</button></div>
+<div class="card"><span class="lb">VOICE INPUT</span>
+<label class="mu" for="lv">Simulated voice level: <span id="lvv">auto</span></label>
+<input id="lv" type="range" min="0" max="100" value="0" aria-label="Simulated voice level">
+<button class="btn o" id="mic" style="min-height:48px">Try real microphone</button>
+<span class="mu" id="micnote">Auto demo plays a speech-like pattern while listening. The real mic only works if your browser allows it here.</span></div>
+<div class="card tw" id="tw"><span class="lb">ORB TUNING</span></div>
+<div class="card"><span class="lb">ACTIVE TRIGGERS</span>
+<div class="row"><div><b>Jarvis</b><div style="display:flex;gap:6px;margin-top:5px"><span class="pill a">CAPTURE COMMAND</span><span class="pill">NORMAL</span></div></div></div>
+<div class="row"><div><b>Bruv</b><div style="display:flex;gap:6px;margin-top:5px"><span class="pill a">OPEN ASSISTANT</span><span class="pill">NORMAL</span></div></div></div></div>
+</main>
+<script>
+(function(){
+var cv=document.getElementById('c'),ctx=cv.getContext('2d'),TAU=Math.PI*2,N=96;
+var reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+var P={spin:2.4,gain:1.6,attack:12,release:110,deform:1,kick:1,idle:1,turn:350,soft:1,opa:0.72,size:1};
+var mode='idle',lvlManual=null,micLevel=null,energy=0,phase=0,rot=0,av=0,el=0,kick=0,last=0,pts=new Float32Array(N*2);
+var chip=document.getElementById('chip'),msg=document.getElementById('msg'),sub=document.getElementById('sub');
+function size(){var d=window.devicePixelRatio||1,w=cv.clientWidth;cv.width=cv.height=Math.round(w*d);}
+size();addEventListener('resize',size);
+function setMode(m){mode=m;
+ document.querySelectorAll('.seg button').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.m===m)});
+ chip.className='chip'+(m==='listen'?' l':m==='speak'?' s':'');
+ chip.textContent=m==='listen'?'LISTENING':m==='speak'?'SPEAKING':'IDLE';
+ msg.textContent=m==='listen'?'Listening for your command…':m==='speak'?'Replying…':'Tap the orb to speak';
+ sub.textContent=m==='listen'?'Clockwise spin · reacts to your voice':m==='speak'?'Counter-clockwise spin · smooth reversal':'Idle: soft drift · no recorder running';
+ document.getElementById('go').textContent=m==='listen'?'Stop Far-Field Listener':'Start Far-Field Listener';
+ document.getElementById('go').className='btn'+(m==='listen'?' o':'');}
+document.getElementById('go').onclick=function(){setMode(mode==='listen'?'idle':'listen')};
+cv.onclick=function(){setMode(mode==='listen'?'idle':'listen')};
+document.querySelectorAll('.seg button').forEach(function(b){b.onclick=function(){setMode(b.dataset.m)}});
+var lv=document.getElementById('lv'),lvv=document.getElementById('lvv');
+lv.oninput=function(){lvlManual=+lv.value/100;lvv.textContent=lv.value+'%'};
+// real mic (optional)
+document.getElementById('mic').onclick=function(){
+ var n=document.getElementById('micnote');
+ try{navigator.mediaDevices.getUserMedia({audio:true}).then(function(s){
+  var ac=new (window.AudioContext||window.webkitAudioContext)(),an=ac.createAnalyser();an.fftSize=1024;
+  ac.createMediaStreamSource(s).connect(an);var buf=new Float32Array(an.fftSize);
+  micLevel=function(){an.getFloatTimeDomainData(buf);var p=0;for(var i=0;i<buf.length;i++)p=Math.max(p,Math.abs(buf[i]));
+   var db=20*Math.log10(p+1e-5);return db<-58?0:Math.pow(Math.min(1,(db+58)/36),0.9)};
+  n.textContent='Real microphone active: visualization only, nothing is recorded or sent.';setMode('listen');
+ }).catch(function(){n.textContent='Microphone is blocked in this view, so the demo uses simulated voice.'})}
+ catch(e){n.textContent='Microphone is not available here, so the demo uses simulated voice.'}};
+function sim(t){var s=Math.max(0,Math.sin(t*2.1)*0.6+Math.sin(t*0.7+1)*0.5)*(0.55+0.45*Math.sin(t*7.3)*Math.sin(t*3.1));
+ return Math.min(1,Math.max(0,s*1.1));}
+function blob(cx,cy,R,k,e){
+ var d=(0.06+e*0.42+kick*0.06)*P.deform;
+ for(var i=0;i<N;i++){var a=i/N*TAU+k*0.12;
+  var w=Math.sin(a*3+phase*(0.62+k*0.07)+k)*0.46+Math.sin(a*5-phase*0.43+k*1.7)*0.31+Math.sin(a*2+phase*0.29-k)*0.23;
+  var as=Math.sin(a+0.65)*0.32+Math.cos(a*2-0.4)*0.18;
+  var lw=(Math.sin(a*3-el*0.91+Math.sin(el*0.37))*0.22+Math.cos(a*4+el*0.67)*0.14)*P.idle;
+  var rp=Math.sin(a*8-phase*2.35)*(e*0.07+kick*0.03)+Math.sin(a*6+phase*1.9)*e*0.05;
+  var r=R*(1+(w+as+lw)*d+rp);
+  pts[i*2]=cx+Math.cos(a+rot)*r*(1+e*0.03);pts[i*2+1]=cy+Math.sin(a+rot)*r*(1-e*0.02);}
+ ctx.beginPath();
+ for(var j=0;j<N;j++){var p0=((j-1+N)%N)*2,p1=j*2,p2=((j+1)%N)*2,p3=((j+2)%N)*2;
+  if(j===0)ctx.moveTo(pts[p1],pts[p1+1]);
+  ctx.bezierCurveTo(pts[p1]+(pts[p2]-pts[p0])/6,pts[p1+1]+(pts[p2+1]-pts[p0+1])/6,pts[p2]-(pts[p3]-pts[p1])/6,pts[p2+1]-(pts[p3+1]-pts[p1+1])/6,pts[p2],pts[p2+1]);}
+ ctx.closePath();}
+function frame(ts){
+ var dt=Math.min(0.05,Math.max(0.001,(ts-(last||ts))/1000));last=ts;
+ var tgt=0;
+ if(mode==='listen'){tgt=micLevel?micLevel():(lvlManual!==null?lvlManual:sim(ts/1000));}
+ else if(mode==='speak'){tgt=Math.max(0,sim(ts/1000+3))*0.7;}
+ tgt=Math.min(1,tgt*P.gain);
+ if(reduce){energy=0;phase=0;rot=0;av=0;el=0;kick=0;}else{
+  el+=dt;var prev=energy,tau=(tgt>energy?P.attack:P.release)/1000;energy+=(tgt-energy)*(1-Math.exp(-dt/tau));kick=Math.min(1.5,kick*Math.exp(-dt/0.12)+Math.max(0,energy-prev)*14*P.kick);
+  phase=(phase+dt*(0.35+energy*1.6+kick*2.2))%TAU;
+  var ts2=P.spin*(mode==='listen'?0.55:mode==='speak'?-0.48:Math.sin(el*0.23)*0.075+Math.sin(el*0.11)*0.04);
+  av+=(ts2-av)*(1-Math.exp(-dt/(P.turn/1000)));rot=(rot+av*dt)%TAU;}
+ var W=cv.width,m=W,idle=1-energy*0.65;
+ var R=m*P.size*(0.24+energy*0.07+kick*0.01)*(1+Math.sin(el*0.72)*0.018*idle);
+ var cx=W/2+Math.sin(el*0.41)*m*0.009*idle,cy=W/2+Math.cos(el*0.33)*m*0.007*idle;
+ ctx.clearRect(0,0,W,W);ctx.globalAlpha=P.opa;
+ // soft membrane: stacked low-alpha blobs, no edge line
+ for(var k=0;k<14;k++){var s=1.14-k*0.03;blob(cx,cy,R*s,k*0.05,energy);
+  ctx.globalAlpha=Math.min(1,P.opa*P.soft);ctx.fillStyle=k<7?'rgba(103,232,249,0.045)':'rgba(110,231,183,0.06)';ctx.fill();}ctx.globalAlpha=P.opa;
+ // body with edge-fading gradient
+ blob(cx,cy,R*1.0,0,energy);
+ var g=ctx.createRadialGradient(cx-R*0.25,cy-R*0.3,R*0.05,cx,cy,R*1.12);
+ g.addColorStop(0,'rgba(196,255,229,0.55)');g.addColorStop(0.35,'rgba(110,231,183,0.55)');
+ g.addColorStop(0.7,'rgba(25,144,124,0.40)');g.addColorStop(1,'rgba(8,55,51,0)');
+ ctx.fillStyle=g;ctx.fill();
+ // internal volumes (rotate with body)
+ for(var v=0;v<4;v++){var a=rot*1.3+v*1.7+phase*0.2,vx=cx+Math.cos(a)*R*0.38,vy=cy+Math.sin(a*1.1)*R*0.34;
+  var vg=ctx.createRadialGradient(vx,vy,0,vx,vy,R*(0.5+energy*0.15));
+  vg.addColorStop(0,v%2?'rgba(103,232,249,0.22)':'rgba(110,231,183,0.2)');vg.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=vg;ctx.beginPath();ctx.arc(vx,vy,R*0.7,0,TAU);ctx.fill();}
+ // fixed soft refraction + absorption (screen space)
+ var h=ctx.createRadialGradient(cx-R*0.35,cy-R*0.4,0,cx-R*0.35,cy-R*0.4,R*0.55);
+ h.addColorStop(0,'rgba(196,255,229,0.30)');h.addColorStop(1,'rgba(196,255,229,0)');ctx.fillStyle=h;ctx.fillRect(0,0,W,W);
+ var ab=ctx.createRadialGradient(cx+R*0.4,cy+R*0.45,0,cx+R*0.4,cy+R*0.45,R*0.7);
+ ab.addColorStop(0,'rgba(8,55,51,0.30)');ab.addColorStop(1,'rgba(8,55,51,0)');ctx.fillStyle=ab;ctx.fillRect(0,0,W,W);
+ ctx.globalAlpha=1;
+ requestAnimationFrame(frame);}
+var SPEC=[['spin','Rotation speed ×',0,8,0.1],['gain','Mic gain',0.5,3,0.05],['attack','Attack (ms)',2,80,1],['release','Release (ms)',30,500,5],['deform','Deformation',0.3,2,0.05],['kick','Transient kick',0,3,0.05],['idle','Idle wiggle',0,2.5,0.05],['turn','Direction smoothing (ms)',50,1000,10],['soft','Edge softness',0,2.5,0.05],['opa','Body opacity',0.3,1,0.01],['size','Size',0.7,1.2,0.01]];
+var D=JSON.parse(JSON.stringify(P)),tw=document.getElementById('tw');
+SPEC.forEach(function(s){var id='p_'+s[0],w=document.createElement('div');
+ w.innerHTML='<label class="mu" for="'+id+'">'+s[1]+': <b id="'+id+'v">'+P[s[0]]+'</b></label><input id="'+id+'" type="range" min="'+s[2]+'" max="'+s[3]+'" step="'+s[4]+'" value="'+P[s[0]]+'">';
+ tw.appendChild(w);w.querySelector('input').oninput=function(e){P[s[0]]=+e.target.value;document.getElementById(id+'v').textContent=e.target.value;};});
+var tb=document.createElement('div');tb.className='tb';tb.innerHTML='<button id="rs">Reset</button><button id="sc">Show config</button>';tw.appendChild(tb);
+var cf=document.createElement('div');cf.id='cfg';tw.appendChild(cf);
+document.getElementById('rs').onclick=function(){SPEC.forEach(function(s){P[s[0]]=D[s[0]];document.getElementById('p_'+s[0]).value=D[s[0]];document.getElementById('p_'+s[0]+'v').textContent=D[s[0]];});cf.textContent='';};
+document.getElementById('sc').onclick=function(){cf.textContent=JSON.stringify(P);};
+setMode('idle');requestAnimationFrame(frame);
+})();
+</script></body></html>
