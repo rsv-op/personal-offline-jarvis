@@ -1,29 +1,44 @@
 package com.example.voiceassistant.ui
 
+import android.animation.ValueAnimator
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performTextInput
 import com.example.voiceassistant.nlp.NlpProcessor
 import com.example.voiceassistant.statemachine.AssistantUiState
 import com.example.voiceassistant.vault.JarvisMemory
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class AssistantScreenTest {
     @get:Rule
     val composeTestRule = createComposeRule()
+
+    @Before
+    fun enableReducedMotionForRobolectric() {
+        // Exercise the production reduced-motion branch so the live frame loop cannot starve test idling.
+        ReflectionHelpers.setStaticField(ValueAnimator::class.java, "sDurationScale", 0f)
+        assertFalse("Robolectric animator scale should activate reduced motion", ValueAnimator.areAnimatorsEnabled())
+    }
 
     @Test
     fun `listening state renders orb and transcript`() {
@@ -39,7 +54,33 @@ class AssistantScreenTest {
 
         composeTestRule.onNodeWithTag("StatusText").assertTextEquals("Listening offline — tap to stop")
         composeTestRule.onNodeWithTag("AssistantOrb").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("TranscriptText").assertIsDisplayed().assertTextEquals("hello")
+        composeTestRule.onNodeWithTag("TranscriptText")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assertTextEquals("hello")
+    }
+
+    @Test
+    fun `orb tap remains available through the full hit target`() {
+        var tapCount = 0
+        composeTestRule.setContent {
+            AssistantScreen(
+                uiState = AssistantUiState.Idle,
+                transcript = "",
+                onConfirm = {},
+                onDeny = {},
+                onManualWake = { tapCount += 1 },
+            )
+        }
+
+        composeTestRule.onNodeWithTag("AssistantOrb")
+            .assertIsDisplayed()
+            .assertContentDescriptionEquals("Start listening")
+            .performTouchInput {
+                click()
+                click(Offset(2f, 2f))
+            }
+        assertEquals(2, tapCount)
     }
 
     @Test

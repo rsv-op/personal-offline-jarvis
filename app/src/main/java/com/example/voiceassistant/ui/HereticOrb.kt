@@ -1,146 +1,153 @@
 package com.example.voiceassistant.ui
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import android.animation.ValueAnimator
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.voiceassistant.statemachine.AssistantUiState
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.sin
 
-/**
- * 3 s deliberate hold opens the Diagnose tab. Compose's default
- * long-press threshold is ~400 ms, which made the Diagnose tab
- * open whenever the user held the orb for a slow tap. 3 s matches
- * the user's mental model: a press is for listening, a sustained
- * hold is for diagnostics.
- */
 private const val ORB_LONG_PRESS_THRESHOLD_MS = 3_000L
+private const val MEMBRANE_LAYERS = 14
+
+private val MEMBRANE_CYAN = Color(0xFF22D3EE)
+private val MEMBRANE_MINT = Color(0xFF6EE7B7)
+private val CORE_HIGHLIGHT = Color(0xFFC4FFE5)
+private val CORE_MINT = Color(0xFF6EE7B7)
+private val CORE_TEAL = Color(0xFF19907C)
+private val CORE_DEEP_TRANSPARENT = Color(0x00083733)
+private val VOLUME_COLORS = arrayOf(
+    Color(0x55A7F3D0),
+    Color(0x442DD4BF),
+    Color(0x3D67E8F9),
+    Color(0x4A0F766E),
+)
 
 /**
- * The Heretic orb shown on the home screen.
- *
- * The design is a multi-ring sphere with a magenta plasma core, a diamond sigil
- * in the middle, and a faint "HERETIC" mark inside the inner ring. The rings
- * rotate slowly in alternating directions; the whole orb pulses when the
- * assistant is actively listening or processing.
- *
- * The orb is drawn into a single [Canvas]. The two path objects ([diamond]
- * and [cross]) are built once via [remember] so per-frame allocation is just
- * a [translate] copy on each path — every other draw call re-uses geometry.
- * State changes that affect the rotation (Listening, Processing) bump the
- * [Animatable] for the pulse so the same set of rings reads as alive.
- *
- * `combinedClickable` keeps the long-press → diagnose gesture so the existing
- * `AssistantOrb` test tag and the long-press hook into the diagnose screen
- * still work. The hit area is the full orb box, not just the visible rings,
- * so a user who taps the dark space between rings still gets a press
- * response.
+ * Large voice-reactive ferrofluid orb. The only audio input is the existing dBFS value;
+ * microphone ownership and lifecycle remain in AudioCaptureSource.
  */
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun HereticOrb(
     uiState: AssistantUiState,
     onClick: () -> Unit,
     onLongPress: () -> Unit,
-    size: Dp = 168.dp,
-    modifier: Modifier = Modifier
+    size: Dp = 320.dp,
+    modifier: Modifier = Modifier,
+    levelDb: Float = -60f,
 ) {
-    // Two rotations in opposite directions for the cyan and magenta ring
-    // layers, plus a slower rotation for the dashed outer ring. They are all
-    // driven by a single [rememberInfiniteTransition] so the frame timing is
-    // synchronised and there is exactly one animation tick per frame, not
-    // three.
-    val transition = rememberInfiniteTransition(label = "heretic-orb")
-    val ringRotationCyan by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 18_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "ring-rotation-cyan"
-    )
-    val ringRotationMagenta by transition.animateFloat(
-        initialValue = 360f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 24_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "ring-rotation-magenta"
-    )
-    val ringRotationOuter by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 30_000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "ring-rotation-outer"
-    )
+    val motion = remember { VoiceOrbMotion() }
+    val geometry = remember { VoiceBlobGeometry() }
+    val bodyPath = remember { Path() }
+    val membranePath = remember { Path() }
+    val bodyLayerPaint = remember { Paint() }
+    var frameTick by remember { mutableLongStateOf(0L) }
 
-    // Pulse animates between 1.0 and 1.06. Listening/Processing drives the
-    // upper bound higher; idle lets it sit at 1.0. The animation is one-way:
-    // a state change updates the [Animatable] target, and tween() smooths the
-    // transition.
-    val pulse = remember { Animatable(1f) }
-    val isActive = uiState is AssistantUiState.Listening ||
-        uiState is AssistantUiState.Processing
-    LaunchedEffect(isActive) {
-        val target = if (isActive) 1.06f else 1.0f
-        pulse.animateTo(target, animationSpec = tween(600, easing = FastOutSlowInEasing))
+    motion.targetDb = levelDb
+    val context = LocalContext.current
+    var reducedMotion by remember { mutableStateOf(!ValueAnimator.areAnimatorsEnabled()) }
+    DisposableEffect(context) {
+        val resolver = context.contentResolver
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                reducedMotion = !ValueAnimator.areAnimatorsEnabled()
+            }
+        }
+        resolver.registerContentObserver(
+            Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
+            false,
+            observer,
+        )
+        onDispose { resolver.unregisterContentObserver(observer) }
     }
-    val pulseValue = pulse.value
+
+    val listening = uiState is AssistantUiState.Listening
+    val responding = uiState is AssistantUiState.Speaking
+    LaunchedEffect(listening, responding, reducedMotion) {
+        if (reducedMotion) {
+            motion.update(
+                deltaNanos = 16_666_667L,
+                listening = listening,
+                responding = responding,
+                reduced = true,
+            )
+            frameTick++
+            return@LaunchedEffect
+        }
+
+        var lastNanos = 0L
+        while (true) {
+            withFrameNanos { now ->
+                val delta = if (lastNanos == 0L) 16_666_667L else now - lastNanos
+                lastNanos = now
+                motion.update(
+                    deltaNanos = delta,
+                    listening = listening,
+                    responding = responding,
+                    reduced = false,
+                )
+                frameTick = now
+            }
+        }
+    }
+
+    val accessibilityDescription = when (uiState) {
+        is AssistantUiState.Listening -> "Stop listening"
+        is AssistantUiState.Processing -> "Processing"
+        is AssistantUiState.NeedsConfirmation -> "Action needs confirmation"
+        is AssistantUiState.Executing -> "Executing confirmed action"
+        is AssistantUiState.Speaking -> "Assistant speaking"
+        else -> "Start listening"
+    }
+    val accessibilityAction = if (listening) "Stop listening" else "Start listening"
 
     Box(
         modifier = modifier
             .size(size)
-            .clip(CircleShape)
-            // Custom press detection so the long-press threshold is
-            // explicit. Compose's [combinedClickable] uses the platform
-            // default long-press timeout (~400 ms), which is too short:
-            // a user who taps the orb to start listening would
-            // sometimes hold for half a second and accidentally open
-            // the Diagnose tab. We want a deliberate, sustained
-            // gesture to open Diagnose, so the threshold is 3 s.
-            //
-            // Behavior:
-            //   * press + release before 3 s   -> onClick()  (start/stop listening)
-            //   * press held >= 3 s            -> onLongPress() (open Diagnose)
-            //   * long-press fires once; the eventual release does nothing
+            // The full square remains the hit target; the organic drawing is not circle-clipped.
             .pointerInput(Unit) {
                 coroutineScope {
                     awaitEachGesture {
@@ -154,8 +161,7 @@ fun HereticOrb(
                         }
                         while (true) {
                             val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull { it.id == down.id }
-                                ?: break
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (change.changedToUp()) {
                                 longPressJob.cancel()
                                 if (!longPressFired) onClick()
@@ -169,149 +175,127 @@ fun HereticOrb(
                     }
                 }
             }
+            .semantics {
+                contentDescription = accessibilityDescription
+                role = Role.Button
+                this.onClick(label = accessibilityAction) {
+                    onClick()
+                    true
+                }
+            }
             .testTag("AssistantOrb"),
-        contentAlignment = Alignment.Center
+        contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.size(size)) {
-            drawHereticOrb(
-                ringRotationCyan = ringRotationCyan,
-                ringRotationMagenta = ringRotationMagenta,
-                ringRotationOuter = ringRotationOuter,
-                pulse = pulseValue,
-                isActive = isActive
+            // Snapshot reads here invalidate only Canvas drawing, not the full AssistantScreen.
+            val activeTick = frameTick
+            if (activeTick == Long.MIN_VALUE) return@Canvas
+
+            val canvasSize = this.size
+            val minDim = min(canvasSize.width, canvasSize.height)
+            val idleWeight = if (listening || responding) 0.2f else 1f
+            val idleBreath = 1f + sin(motion.elapsed * 0.72f) * 0.018f * idleWeight
+            val radius = minDim * OrbTuning.SIZE *
+                (0.24f + motion.energy * 0.07f + motion.kick * 0.01f) * idleBreath
+            val cx = canvasSize.width * 0.5f + sin(motion.elapsed * 0.41f) * minDim * 0.012f * idleWeight
+            val cy = canvasSize.height * 0.5f + cos(motion.elapsed * 0.33f) * minDim * 0.010f * idleWeight
+
+            // 14 soft membrane layers are drawn outside the body saveLayer.
+            val membraneGain = (OrbTuning.BODY_ALPHA * OrbTuning.SOFT).coerceAtMost(1f)
+            for (k in 0 until MEMBRANE_LAYERS) {
+                val scale = 1.14f - k * 0.03f
+                val layer = k * 0.05f
+                val color = if (k < 7) {
+                    MEMBRANE_CYAN.copy(alpha = 0.045f * membraneGain)
+                } else {
+                    MEMBRANE_MINT.copy(alpha = 0.06f * membraneGain)
+                }
+                geometry.updatePath(membranePath, cx, cy, radius * scale, motion, layer = layer)
+                drawPath(path = membranePath, color = color)
+            }
+
+            // One group-opacity layer keeps the body and its four volumes at 72% visibility.
+            val layerExtent = minDim * 0.7f
+            val layerBounds = Rect(
+                left = cx - layerExtent,
+                top = cy - layerExtent,
+                right = cx + layerExtent,
+                bottom = cy + layerExtent,
             )
+            bodyLayerPaint.alpha = OrbTuning.BODY_ALPHA
+            geometry.updatePath(bodyPath, cx, cy, radius, motion, layer = 0f)
+
+            val canvas = drawContext.canvas
+            canvas.saveLayer(layerBounds, bodyLayerPaint)
+            try {
+                val bodyBrush = Brush.radialGradient(
+                    0.00f to CORE_HIGHLIGHT,
+                    0.34f to CORE_MINT,
+                    0.70f to CORE_TEAL,
+                    1.00f to CORE_DEEP_TRANSPARENT,
+                    center = Offset(cx, cy),
+                    radius = radius * 1.18f,
+                )
+                drawPath(path = bodyPath, brush = bodyBrush)
+
+                clipPath(path = bodyPath) {
+                    drawInternalVolumes(cx, cy, radius, motion)
+
+                    // Fixed upper-left highlight and lower-right absorption do not rotate.
+                    val highlightCenter = Offset(cx - radius * 0.34f, cy - radius * 0.34f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.00f to Color(0x88E6FFF5),
+                            0.55f to Color(0x286EE7B7),
+                            1.00f to Color.Transparent,
+                            center = highlightCenter,
+                            radius = radius * 0.72f,
+                        ),
+                        radius = radius * 0.72f,
+                        center = highlightCenter,
+                    )
+
+                    val shadowCenter = Offset(cx + radius * 0.36f, cy + radius * 0.38f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.00f to Color(0x99041E1C),
+                            0.60f to Color(0x44083733),
+                            1.00f to Color.Transparent,
+                            center = shadowCenter,
+                            radius = radius * 0.85f,
+                        ),
+                        radius = radius * 0.85f,
+                        center = shadowCenter,
+                    )
+                }
+            } finally {
+                canvas.restore()
+            }
         }
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawHereticOrb(
-    ringRotationCyan: Float,
-    ringRotationMagenta: Float,
-    ringRotationOuter: Float,
-    pulse: Float,
-    isActive: Boolean
+private fun DrawScope.drawInternalVolumes(
+    cx: Float,
+    cy: Float,
+    radius: Float,
+    m: VoiceOrbMotion,
 ) {
-    val w = size.width
-    val h = size.height
-    val center = Offset(w / 2f, h / 2f)
-    val baseRadius = min(w, h) / 2f
-    val r = baseRadius * pulse
-    // A small inset so the outermost ring sits just inside the box edge.
-    val outerR = r * 0.96f
-    val midR = r * 0.78f
-    val innerR = r * 0.58f
-    val coreR = r * 0.36f
-    val sigilR = r * 0.18f
-
-    // Outer dashed ring (slow rotation, low alpha). The dash pattern is fixed
-    // in pixel space; the dashes get visually longer/shorter as the orb is
-    // resized, which is acceptable for a decorative element.
-    rotate(ringRotationOuter, pivot = center) {
+    val drift = 0.24f + m.energy * 0.14f
+    for (i in 0 until 4) {
+        val baseAngle = i * 1.5707964f + m.rotation * 0.65f + m.phase * (0.35f + i * 0.08f)
+        val dist = radius * drift * (0.85f + sin(m.elapsed * (0.5f + i * 0.11f)) * 0.25f)
+        val center = Offset(cx + cos(baseAngle) * dist, cy + sin(baseAngle) * dist)
+        val volumeRadius = radius * (0.48f + (i % 2) * 0.10f + m.energy * 0.08f)
         drawCircle(
-            color = JarvisCyan.copy(alpha = 0.18f),
-            radius = outerR,
-            center = center,
-            style = Stroke(
-                width = 1.5.dp.toPx(),
-                pathEffect = PathEffect.dashPathEffect(
-                    intervals = floatArrayOf(6f, 8f),
-                    phase = 0f
-                ),
-                cap = StrokeCap.Round
-            )
-        )
-    }
-
-    // Mid cyan ring (full opacity, medium rotation) with a soft halo.
-    rotate(ringRotationCyan, pivot = center) {
-        drawCircle(
-            color = JarvisCyan.copy(alpha = 0.85f),
-            radius = midR,
-            center = center,
-            style = Stroke(width = 1.5.dp.toPx())
-        )
-        drawCircle(
-            color = JarvisCyan.copy(alpha = 0.25f),
-            radius = midR * 1.04f,
-            center = center,
-            style = Stroke(width = 4.dp.toPx())
-        )
-    }
-
-    // Inner magenta ring (counter-rotation, brighter when active) with halo.
-    val magentaAlpha = if (isActive) 1f else 0.7f
-    rotate(ringRotationMagenta, pivot = center) {
-        drawCircle(
-            color = HereticMagenta.copy(alpha = magentaAlpha),
-            radius = innerR,
-            center = center,
-            style = Stroke(width = 1.8.dp.toPx())
-        )
-        drawCircle(
-            color = HereticMagenta.copy(alpha = 0.22f * magentaAlpha),
-            radius = innerR * 1.06f,
-            center = center,
-            style = Stroke(width = 5.dp.toPx())
-        )
-    }
-
-    // Plasma core: a radial gradient from HereticCore to transparent. The
-    // gradient is what makes the orb read as a glowing sphere rather than a
-    // stack of flat rings.
-    drawCircle(
-        brush = Brush.radialGradient(
-            colors = listOf(
-                HereticMagenta.copy(alpha = 0.85f),
-                HereticCore.copy(alpha = 0.55f),
-                Color.Transparent
+            brush = Brush.radialGradient(
+                0.00f to VOLUME_COLORS[i],
+                1.00f to Color.Transparent,
+                center = center,
+                radius = volumeRadius,
             ),
+            radius = volumeRadius,
             center = center,
-            radius = coreR
-        ),
-        radius = coreR,
-        center = center
-    )
-
-    // Sigil: a diamond outline with a cross inside, drawn in [JarvisCyan] for
-    // high contrast against the magenta core. The sigil is rotated to match
-    // the inner magenta ring so it tracks that ring visually. We rebuild the
-    // sigil in pixel space every frame because the cached normalised paths
-    // cannot be cheaply re-anchored in Compose's [Path] API; the geometry
-    // is tiny (5 points for the diamond, 4 for the cross) so the cost is
-    // negligible.
-    rotate(ringRotationMagenta, pivot = center) {
-        val diamond = Path().apply {
-            moveTo(center.x, center.y - sigilR * 0.55f)
-            lineTo(center.x + sigilR * 0.32f, center.y)
-            lineTo(center.x, center.y + sigilR * 0.55f)
-            lineTo(center.x - sigilR * 0.32f, center.y)
-            close()
-        }
-        drawPath(
-            path = diamond,
-            color = JarvisCyan,
-            style = Stroke(width = 1.4.dp.toPx())
-        )
-        val cross = Path().apply {
-            moveTo(center.x, center.y - sigilR * 0.18f)
-            lineTo(center.x, center.y + sigilR * 0.18f)
-            moveTo(center.x - sigilR * 0.13f, center.y)
-            lineTo(center.x + sigilR * 0.13f, center.y)
-        }
-        drawPath(
-            path = cross,
-            color = JarvisCyan,
-            style = Stroke(
-                width = 1.2.dp.toPx(),
-                cap = StrokeCap.Round
-            )
         )
     }
-
-    // A tiny centre dot to anchor the sigil.
-    drawCircle(
-        color = Color.White.copy(alpha = 0.9f),
-        radius = 1.4.dp.toPx(),
-        center = center
-    )
 }
