@@ -90,6 +90,8 @@ import com.example.voiceassistant.engine.TriggerConfigRepository.AssignedAction
 import com.example.voiceassistant.engine.TriggerConfigRepository.ActionType
 import com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction
 import com.example.voiceassistant.engine.TriggerConfigRepository.Sensitivity
+import com.example.voiceassistant.statemachine.AssistantUiState
+import com.example.voiceassistant.ui.HereticOrb
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.window.Dialog
@@ -442,7 +444,7 @@ private fun JarvisApp(
 }
 
 @Composable
-private fun VoicePage(
+internal fun VoicePage(
     listener: ListenerUiState,
     selection: EngineSelection,
     triggers: List<Trigger>,
@@ -455,12 +457,29 @@ private fun VoicePage(
     onUnderstand: () -> Unit,
     onCancelPending: () -> Unit,
 ) {
+    val orbUiState = when {
+        listener.isRunning -> AssistantUiState.Listening
+        listener.isStarting || listener.isCommandActive -> AssistantUiState.Processing
+        else -> AssistantUiState.Idle
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                HereticOrb(
+                    uiState = orbUiState,
+                    onClick = onToggleListener,
+                    // The active Voice page has no diagnostics view-model; keep long-press separate from listener toggling.
+                    onLongPress = {},
+                    size = 280.dp,
+                    levelDb = listener.audioLevelDb,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
             StatusCard(listener)
             Spacer(Modifier.height(12.dp))
             Button(onClick = onToggleListener, modifier = Modifier.fillMaxWidth(), enabled = !listener.isStarting) {

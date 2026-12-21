@@ -1,0 +1,62 @@
+package com.example.voiceassistant
+
+import android.animation.ValueAnimator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import com.example.voiceassistant.engine.EngineSelection
+import com.example.voiceassistant.engine.ListenerUiState
+import java.io.File
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class VoicePageOrbTest {
+    @get:Rule
+    val composeTestRule = createComposeRule()
+
+    @Before
+    fun enableReducedMotionForRobolectric() {
+        ReflectionHelpers.setStaticField(ValueAnimator::class.java, "sDurationScale", 0f)
+        assertFalse(ValueAnimator.areAnimatorsEnabled())
+    }
+
+    @Test
+    fun `active voice page shows orb and routes its tap to listener toggle`() {
+        var toggleCount = 0
+        composeTestRule.setContent {
+            MaterialTheme {
+                VoicePage(
+                    listener = ListenerUiState(isRunning = true, audioLevelDb = -24f),
+                    selection = EngineSelection(),
+                    triggers = emptyList(),
+                    tokensFile = File("tokens.txt"),
+                    onToggleListener = { toggleCount++ },
+                    onThreshold = {},
+                    onSaveTrigger = {},
+                    onDeleteTrigger = {},
+                    onTestFlashlight = {},
+                    onUnderstand = {},
+                    onCancelPending = {},
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("AssistantOrb")
+            .assertIsDisplayed()
+            .assertContentDescriptionEquals("Stop listening")
+            .performClick()
+        assertEquals(1, toggleCount)
+    }
+}
