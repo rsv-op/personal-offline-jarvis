@@ -81,6 +81,29 @@ class SherpaOnnxSttEngineTest {
     }
 
     @Test
+    fun `an empty prefixed tokens file is refused`() {
+        val directory = modelDirectory()
+        File(directory, "base.en-tokens.txt").writeText(" ")
+
+        val message = initializeExpectingFailure(directory.absolutePath)
+
+        assertEquals("tokens.txt is missing or empty", message)
+    }
+
+    @Test
+    fun `prefixed sherpa tokens initialize a supported model`() {
+        val directory = modelDirectory()
+        File(directory, "tiny.en-tokens.txt").writeText("<unk> 0")
+        File(directory, "tiny.en-encoder.onnx").writeBytes(byteArrayOf(1))
+        File(directory, "tiny.en-decoder.onnx").writeBytes(byteArrayOf(1))
+
+        engine.initialize(directory.absolutePath)
+
+        assertEquals("", engine.getPartialText())
+        engine.release()
+    }
+
+    @Test
     fun `a refused model leaves the engine uninitialized`() {
         val directory = modelDirectory()
         File(directory, "tokens.txt").createNewFile()

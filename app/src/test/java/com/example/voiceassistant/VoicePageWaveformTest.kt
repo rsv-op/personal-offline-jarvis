@@ -22,7 +22,7 @@ import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
-class VoicePageOrbTest {
+class VoicePageWaveformTest {
     @get:Rule
     val composeTestRule = createComposeRule()
 
@@ -33,7 +33,7 @@ class VoicePageOrbTest {
     }
 
     @Test
-    fun `active voice page shows orb and routes its tap to listener toggle`() {
+    fun `active voice page shows waveform and routes its tap to listener toggle`() {
         var toggleCount = 0
         composeTestRule.setContent {
             MaterialTheme {
@@ -53,7 +53,7 @@ class VoicePageOrbTest {
             }
         }
 
-        composeTestRule.onNodeWithTag("AssistantOrb")
+        composeTestRule.onNodeWithTag("VoiceWaveform")
             .assertIsDisplayed()
             .assertContentDescriptionEquals("Stop listening")
             .performClick()

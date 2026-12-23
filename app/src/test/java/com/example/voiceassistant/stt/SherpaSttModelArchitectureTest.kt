@@ -30,6 +30,16 @@ class SherpaSttModelArchitectureTest {
             SherpaSttModelArchitecture.detect(model("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx")))
     }
 
+    @Test fun `detects models with prefixed sherpa token vocabularies`() {
+        val directory = temp.newFolder().apply {
+            File(this, "base.en-tokens.txt").writeText("<unk> 0")
+            File(this, "base.en-encoder.onnx").createNewFile()
+            File(this, "base.en-decoder.onnx").createNewFile()
+        }
+
+        assertEquals(SherpaSttArchitecture.WHISPER, SherpaSttModelArchitecture.detect(directory))
+    }
+
     @Test fun `does not classify incomplete model`() {
         assertNull(SherpaSttModelArchitecture.detect(model("encoder.onnx")))
     }

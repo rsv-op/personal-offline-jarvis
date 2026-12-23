@@ -149,6 +149,28 @@ class SherpaOnnxModelValidatorTest {
     }
 
     @Test
+    fun `a usable model with prefixed tokens is accepted`() {
+        val directory = modelDirectory()
+        File(directory, "base.en-tokens.txt").writeText("<s> </s>")
+        onnx(directory, "encoder", 1_200_000)
+        onnx(directory, "decoder", 1_200_000)
+        onnx(directory, "joiner", 1_200_000)
+
+        assertNull(SherpaOnnxModelValidator.describeModelProblem(directory))
+        assertTrue(SherpaOnnxModelValidator.isModelDirectory(directory))
+    }
+
+    @Test
+    fun `empty prefixed tokens are reported as an empty vocabulary`() {
+        val directory = modelDirectory()
+        File(directory, "tiny.en-tokens.txt").writeText(" ")
+
+        val message = SherpaOnnxModelValidator.describeModelProblem(directory)
+
+        assertTrue(message.orEmpty().contains("tokens.txt is empty"))
+    }
+
+    @Test
     fun `findOnnx matches both int8 and fp32 encoder names`() {
         val directory = modelDirectory()
         // fp32-style filename

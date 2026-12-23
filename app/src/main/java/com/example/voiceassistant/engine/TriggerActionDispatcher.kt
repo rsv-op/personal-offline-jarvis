@@ -4,7 +4,7 @@ package com.example.voiceassistant.engine
 class TriggerActionDispatcher(
     private val openAssistant: suspend () -> Unit,
     private val offlineAction: suspend (TriggerConfigRepository.DeviceAction?) -> Unit,
-    private val launchApp: (String?) -> Unit,
+    private val launchApp: suspend (String?) -> Unit,
     private val captureCommand: () -> Unit,
     private val confirmOrStop: () -> Unit,
 ) {

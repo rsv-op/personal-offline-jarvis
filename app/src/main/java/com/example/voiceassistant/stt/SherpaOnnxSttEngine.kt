@@ -20,6 +20,7 @@ import kotlin.math.sqrt
 class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMemory) : SttEngine {
     private var modelDirectory: File? = null
     private var architecture: SherpaSttArchitecture? = null
+    private var tokenFile: File? = null
     private var vad: Vad? = null
     private val inputSamples = ArrayList<Short>(SAMPLE_RATE * 6)
     private val speechSamples = ArrayList<Float>(SAMPLE_RATE * 6)
@@ -33,18 +34,15 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
         release()
         val directory = File(modelPath)
         require(directory.isDirectory) { "the model folder does not exist" }
-        val tokens = directory.walkTopDown().firstOrNull {
-            it.isFile && it.name.endsWith("tokens.txt", ignoreCase = true)
-        }
-        require(tokens != null && tokens.length() > 0L && !tokens.readText().isBlank()) {
-            "tokens.txt is missing or empty"
-        }
+        val tokens = SherpaTokenFiles.find(directory)?.takeIf { SherpaTokenFiles.isUsable(it) }
+            ?: throw IllegalArgumentException("tokens.txt is missing or empty")
         val detected = SherpaSttModelArchitecture.detect(directory)
             ?: throw IllegalArgumentException("No supported Whisper, Moonshine or transducer ONNX model found in $modelPath")
         val modelBytes = directory.walkTopDown().filter(File::isFile).sumOf(File::length)
         memoryBudget.refusalReason(modelBytes, headroomMultiplier = 1.5)?.let { throw IllegalStateException(it) }
         modelDirectory = directory
         architecture = detected
+        tokenFile = tokens
         val vadModel = File(directory, "silero_vad.onnx").takeIf { it.isFile && it.length() > 0L }
         if (vadModel != null) {
             val silero = SileroVadModelConfig.builder().setModel(vadModel.absolutePath)
@@ -103,7 +101,7 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
         } else inputSamples.toShortArray().toFloats()
         if (samples.isEmpty()) return ""
 
-        val tokens = File(directory, "tokens.txt")
+        val tokens = tokenFile ?: error("sherpa-onnx STT tokens are unavailable")
         val offlineModel = OfflineModelConfig.builder()
             .setWhisper(whisperConfig(directory, modelKind))
             .setMoonshine(moonshineConfig(directory, modelKind))
@@ -138,6 +136,7 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
         vad = null
         modelDirectory = null
         architecture = null
+        tokenFile = null
         inputSamples.clear(); speechSamples.clear(); vadPending = ShortArray(0)
         lastSpeechSample = 0; sawSpeech = false; finalText = null
     }

@@ -36,7 +36,7 @@ import javax.inject.Singleton
  *    phone, and picks it.
  *
  * Both validate that the result really is a *usable* sherpa-onnx model
- * — non-empty `tokens.txt` plus all three of `encoder-*.onnx`,
+ * — a non-empty `tokens.txt` or prefixed `*-tokens.txt` vocabulary plus all three of `encoder-*.onnx`,
  * `decoder-*.onnx`, `joiner-*.onnx`, plus the size floor — and install
  * it atomically, keeping the previous model until the new one is
  * complete.

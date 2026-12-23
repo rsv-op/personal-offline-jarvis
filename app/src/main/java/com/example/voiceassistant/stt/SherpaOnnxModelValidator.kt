@@ -11,7 +11,7 @@ import java.io.File
  *
  * A valid model directory contains:
  *
- *   * `tokens.txt` — non-empty, the BPE/SentencePiece vocabulary
+ *   * `tokens.txt` or a prefixed `*-tokens.txt` file — non-empty vocabulary
  *   * `encoder-*.onnx` — the streaming encoder graph
  *   * `decoder-*.onnx` — the per-token decoder graph
  *   * `joiner-*.onnx` — the joiner that combines encoder and decoder
@@ -37,9 +37,9 @@ internal object SherpaOnnxModelValidator {
      */
     fun describeModelProblem(directory: File): String? {
         if (!directory.isDirectory) return "the model folder does not exist"
-        val tokens = File(directory, TOKENS_FILE)
-        if (!tokens.isFile) return "$TOKENS_FILE is missing"
-        if (tokens.length() == 0L) return "$TOKENS_FILE is empty"
+        val tokens = SherpaTokenFiles.find(directory)
+            ?: return "$TOKENS_FILE is missing"
+        if (!SherpaTokenFiles.isUsable(tokens)) return "$TOKENS_FILE is empty"
         if (findOnnx(directory, "encoder") == null) {
             return "encoder-*.onnx is missing — the model does not look like a streaming zipformer"
         }
@@ -71,7 +71,7 @@ internal object SherpaOnnxModelValidator {
     fun describeRejection(directory: File): String {
         val files = directory.walkTopDown().filter(File::isFile).toList()
         val megabytes = files.sumOf(File::length) / (1024.0 * 1024.0)
-        val hasTokens = files.any { it.name == TOKENS_FILE }
+        val hasTokens = files.any { SherpaTokenFiles.isTokenFileName(it.name) }
         val onnxCount = files.count { it.name.endsWith(".onnx") }
         return when {
             files.isEmpty() ->

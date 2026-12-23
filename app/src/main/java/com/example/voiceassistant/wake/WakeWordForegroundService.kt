@@ -27,7 +27,9 @@ import com.example.voiceassistant.engine.KwsAssetInstaller
 import com.example.voiceassistant.engine.ListenerStateStore
 import com.example.voiceassistant.engine.SpeechInputEngine
 import com.example.voiceassistant.engine.WakeWordEngine
+import com.example.voiceassistant.execution.SpeechMicrophoneGate
 import com.example.voiceassistant.stt.AudioCaptureSource
+import com.example.voiceassistant.stt.CapturePauseReason
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -67,6 +69,10 @@ class WakeWordForegroundService : Service() {
         settings = EngineSettings(this)
         registry = EngineRegistry(this)
         audioCapture = AudioCaptureSource(this)
+        JarvisRuntime.get(this).setSpeechMicrophoneGate(object : SpeechMicrophoneGate {
+            override suspend fun pauseForSpeech() = audioCapture.pauseCapture(CapturePauseReason.TTS_PLAYBACK)
+            override suspend fun resumeAfterSpeech() = audioCapture.resumeCapture(CapturePauseReason.TTS_PLAYBACK)
+        })
         assets = KwsAssetInstaller(this)
         triggerConfigs = com.example.voiceassistant.engine.TriggerConfigRepository(this)
         dispatcher = WakeWordDispatcher(
@@ -111,6 +117,22 @@ class WakeWordForegroundService : Service() {
             ACTION_RELOAD_KEYWORDS -> scope.launch { lifecycleMutex.withLock { refreshKeywordsLocked() } }
             ACTION_RECONFIGURE -> scope.launch {
                 lifecycleMutex.withLock { if (listening) restartWakeEngineLocked() }
+            }
+            ACTION_RESUME_AFTER_EXTERNAL_APP -> {
+                if (listening) {
+                    scope.launch {
+                        runCatching { audioCapture.resumeCapture(CapturePauseReason.EXTERNAL_APP) }
+                            .onSuccess {
+                                ListenerStateStore.update {
+                                    it.copy(status = "Far-field listening · KWS only", error = null)
+                                }
+                                updateNotification("Listening offline · STT and LLM unloaded")
+                            }
+                            .onFailure { ListenerStateStore.setError(it.message ?: "Could not resume microphone capture") }
+                    }
+                } else {
+                    stopSelf(startId)
+                }
             }
             ACTION_UNDERSTAND -> handleUnderstand()
             ACTION_CANCEL_PENDING -> {
@@ -236,9 +258,9 @@ class WakeWordForegroundService : Service() {
                     ListenerStateStore.update { it.copy(lastResponse = message) }
                 }
                 com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.OPEN_CAMERA ->
-                    startActivity(Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    launchExternalActivity(Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))
                 com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.OPEN_SETTINGS ->
-                    startActivity(Intent(android.provider.Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    launchExternalActivity(Intent(android.provider.Settings.ACTION_SETTINGS))
                 com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.MEDIA_PLAY_PAUSE -> {
                     val audio = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                     val down = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
@@ -252,10 +274,36 @@ class WakeWordForegroundService : Service() {
         }
     }
 
-    private fun launchInstalledApp(packageName: String?) {
+    private suspend fun launchInstalledApp(packageName: String?) {
         val launch = packageName?.let(packageManager::getLaunchIntentForPackage)
-        if (launch == null) ListenerStateStore.setError("Selected app is no longer installed")
-        else startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        if (launch == null) {
+            ListenerStateStore.setError("Selected app is no longer installed")
+            return
+        }
+        try {
+            launchExternalActivity(launch)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            ListenerStateStore.setError(error.message ?: "Could not launch selected app")
+        }
+    }
+
+    private suspend fun launchExternalActivity(intent: Intent) {
+        val pauseCapture = listening
+        try {
+            if (pauseCapture) {
+                audioCapture.pauseCapture(CapturePauseReason.EXTERNAL_APP)
+                ListenerStateStore.update {
+                    it.copy(status = "External app active · microphone released", audioLevelDb = -60f)
+                }
+                updateNotification("Microphone released to the other app · return to resume listening")
+            }
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (error: Exception) {
+            if (pauseCapture) runCatching { audioCapture.resumeCapture(CapturePauseReason.EXTERNAL_APP) }
+            throw error
+        }
     }
 
     private suspend fun handoffToDeviceAssistant() {
@@ -409,6 +457,7 @@ class WakeWordForegroundService : Service() {
                 wakeEngine?.release()
                 wakeEngine = null
                 runCatching { audioCapture.stop() }
+                JarvisRuntime.get(this@WakeWordForegroundService).executionCoordinator.stopActivePlayback()
                 earcon.stop()
                 ListenerStateStore.update {
                     it.copy(
@@ -474,6 +523,8 @@ class WakeWordForegroundService : Service() {
 
     override fun onDestroy() {
         listening = false
+        JarvisRuntime.get(this).executionCoordinator.stopActivePlayback()
+        JarvisRuntime.get(this).setSpeechMicrophoneGate(null)
         wakeEngine?.release()
         speechEngine?.release()
         earcon.stop()
@@ -490,6 +541,7 @@ class WakeWordForegroundService : Service() {
         const val ACTION_UPDATE_THRESHOLD = "com.example.voiceassistant.wake.THRESHOLD"
         const val ACTION_RELOAD_KEYWORDS = "com.example.voiceassistant.wake.RELOAD_KEYWORDS"
         const val ACTION_RECONFIGURE = "com.example.voiceassistant.wake.RECONFIGURE"
+        const val ACTION_RESUME_AFTER_EXTERNAL_APP = "com.example.voiceassistant.wake.RESUME_AFTER_EXTERNAL_APP"
         const val ACTION_UNDERSTAND = "com.example.voiceassistant.wake.UNDERSTAND"
         const val ACTION_CANCEL_PENDING = "com.example.voiceassistant.wake.CANCEL_PENDING"
         const val EXTRA_THRESHOLD = "keywordsThreshold"

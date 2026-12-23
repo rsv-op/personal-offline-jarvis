@@ -1,6 +1,8 @@
-# Voice-reactive orb
+# AssistantScreen voice-reactive orb
 
-The home-screen orb renders a closed, 96-point Catmull–Rom ferrofluid path in Jetpack Compose Canvas. It consumes the existing `levelDb` value passed through `AssistantApp` and `AssistantScreen`; `AudioCaptureSource` remains the only microphone owner. The orb does not create a recorder or alter speech recognition, intent routing, confirmation, or execution.
+The `AssistantScreen` orb renders a closed, 96-point Catmull–Rom ferrofluid path in Jetpack Compose Canvas. It consumes the existing `levelDb` value passed through `AssistantApp` and `AssistantScreen`; `AudioCaptureSource` remains the only microphone owner. The orb does not create a recorder or alter speech recognition, intent routing, confirmation, or execution.
+
+The active `VoicePage` in `MainActivity` uses the separate rolling multi-bar waveform in `ui/VoiceWaveform.kt`; this document describes only the `AssistantScreen` orb.
 
 ## Final preset
 
@@ -29,9 +31,13 @@ Four broad radial volumes and fixed screen-space highlight/shadow gradients are 
 
 The existing `AssistantOrb` tag, full-box tap behavior, and 3-second diagnostics hold remain. Semantics identify the current action/state. When the system animator duration scale disables animations, the orb resets its motion state and stays static.
 
+## Active VoicePage waveform
+
+`MainActivity`'s active Voice tab uses a separate 40-bar waveform. It samples the smoothed `listener.audioLevelDb` envelope into a rolling 50 ms history, applies a `-50 dB` gate, and uses a 45 ms attack / 180 ms release. Reduced-motion mode displays an even level snapshot without a frame loop. Tapping the waveform retains the Voice page's start/stop listener action.
+
 ## Tests
 
-`VoiceOrbMotionTest` covers dB mapping, tuning values, response and kick behavior, reduced motion, directional spin, path closure, and bounded geometry. `AssistantScreenTest` retains its transcript, confirmation, import, teaching, and status assertions, with coverage for orb semantics and the full hit target.
+`VoiceOrbMotionTest` covers dB mapping, tuning values, response and kick behavior, reduced motion, directional spin, path closure, and bounded geometry. `VoiceWaveformMotionTest` covers the Voice page gate, smoothing, rolling buffer, and static reduced-motion snapshot. `AssistantScreenTest` retains its transcript, confirmation, import, teaching, and status assertions, with coverage for orb semantics and the full hit target.
 
 Run the focused UI tests and offline debug APK build with:
 

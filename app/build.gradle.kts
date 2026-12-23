@@ -44,7 +44,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = System.getenv("JARVIS_VERSION_CODE")?.toIntOrNull() ?: 1
-        versionName = "1.1.0-kws-orb"
+        versionName = "1.1.1-kws-voice"
         buildConfigField("boolean", "WHISPER_CPP_ENABLED", enableWhisperCpp.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }

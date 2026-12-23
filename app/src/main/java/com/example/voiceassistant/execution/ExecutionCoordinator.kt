@@ -2,11 +2,18 @@ package com.example.voiceassistant.execution
 
 import com.example.voiceassistant.nlp.AppIntent
 import com.example.voiceassistant.nlp.DurationParser
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 sealed interface ExecutionEvent {
     data object OnExecutionStarted : ExecutionEvent
@@ -16,9 +23,21 @@ sealed interface ExecutionEvent {
 }
 
 interface TtsEngine {
-    fun speak(text: String)
+    suspend fun speak(text: String)
     fun stop()
     fun shutdown()
+}
+
+interface SpeechMicrophoneGate {
+    suspend fun pauseForSpeech()
+    suspend fun resumeAfterSpeech()
+
+    companion object {
+        val NONE = object : SpeechMicrophoneGate {
+            override suspend fun pauseForSpeech() = Unit
+            override suspend fun resumeAfterSpeech() = Unit
+        }
+    }
 }
 
 interface DeviceActionExecutor {
@@ -34,14 +53,17 @@ class ExecutionCoordinator(
     private val actionExecutor: DeviceActionExecutor,
     private val eventDispatcher: (ExecutionEvent) -> Unit,
     private val speechEnabled: () -> Boolean = { true },
+    private val speechMicrophoneGate: SpeechMicrophoneGate = SpeechMicrophoneGate.NONE,
 ) {
     constructor(
         ttsEngine: TtsEngine,
         actionExecutor: DeviceActionExecutor,
         eventDispatcher: (ExecutionEvent) -> Unit,
-    ) : this(lazy { ttsEngine }, actionExecutor, eventDispatcher, { true })
+    ) : this(lazy { ttsEngine }, actionExecutor, eventDispatcher, { true }, SpeechMicrophoneGate.NONE)
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private val speechMutex = Mutex()
+    private val speechJobs = mutableSetOf<Job>()
     @Volatile private var pendingIntent: AppIntent? = null
 
     val hasPendingIntent: Boolean get() = pendingIntent != null
@@ -75,6 +97,7 @@ class ExecutionCoordinator(
 
     /** Stops playback without forcing a previously unused TTS engine to initialize. */
     fun stopActivePlayback() {
+        synchronized(speechJobs) { speechJobs.toList().forEach { it.cancel() } }
         if (lazyTtsEngine.isInitialized()) lazyTtsEngine.value.stop()
     }
 
@@ -87,7 +110,33 @@ class ExecutionCoordinator(
     }
 
     private fun speak(text: String) {
-        if (speechEnabled()) lazyTtsEngine.value.speak(text)
+        if (!speechEnabled() || text.isBlank()) return
+        val speechJob = scope.launch(start = CoroutineStart.LAZY) {
+            speechMutex.withLock {
+                var pauseRequested = false
+                try {
+                    val tts = lazyTtsEngine.value
+                    pauseRequested = true
+                    speechMicrophoneGate.pauseForSpeech()
+                    tts.speak(text)
+                    eventDispatcher(ExecutionEvent.OnSpeechSynthesisCompleted)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    eventDispatcher(ExecutionEvent.OnError(error))
+                } finally {
+                    if (pauseRequested) withContext(NonCancellable) {
+                        runCatching { speechMicrophoneGate.resumeAfterSpeech() }
+                            .onFailure { error ->
+                                eventDispatcher(ExecutionEvent.OnError(error as? Exception ?: RuntimeException(error)))
+                            }
+                    }
+                }
+            }
+        }
+        synchronized(speechJobs) { speechJobs += speechJob }
+        speechJob.invokeOnCompletion { synchronized(speechJobs) { speechJobs -= speechJob } }
+        speechJob.start()
     }
 
     private fun executeIntent(intent: AppIntent) {

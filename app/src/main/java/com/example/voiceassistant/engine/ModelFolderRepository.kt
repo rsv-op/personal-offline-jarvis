@@ -7,6 +7,7 @@ import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.example.voiceassistant.generation.llama.LlamaModelStore
 import com.example.voiceassistant.stt.SherpaSttModelArchitecture
+import com.example.voiceassistant.stt.SherpaTokenFiles
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -203,14 +204,21 @@ class ModelFolderRepository(private val context: Context) {
 
     private fun copySherpaFamily(parent: DocumentFile, target: File, includeKeywords: Boolean) {
         val children = parent.listFiles()
+        val tokenFileName = SherpaTokenFiles.selectTokenFileName(
+            children.filter { it.isFile }.mapNotNull(DocumentFile::getName),
+        )
         children.forEach { child ->
             val name = child.name ?: return@forEach
-            val required = name == "tokens.txt" ||
+            val isTokenFile = child.isFile && name == tokenFileName
+            val required = isTokenFile ||
                 (includeKeywords && name == "keywords.txt") || name.endsWith(".onnx", ignoreCase = true)
-            if (child.isFile && required) copyDocument(child, File(target, name))
+            if (child.isFile && required) {
+                val destinationName = if (isTokenFile) "tokens.txt" else name
+                copyDocument(child, File(target, destinationName))
+            }
         }
         val tokens = File(target, "tokens.txt")
-        require(tokens.isFile && tokens.length() > 0) { "The model folder has no non-empty tokens.txt" }
+        require(SherpaTokenFiles.isUsable(tokens)) { "The model folder has no non-empty tokens.txt" }
         if (includeKeywords) {
             listOf("encoder-", "decoder-", "joiner-").forEach { prefix ->
                 require(target.listFiles()?.any { it.name.startsWith(prefix) && it.length() > 0 } == true) {

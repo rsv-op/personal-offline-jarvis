@@ -7,7 +7,9 @@ enum class SherpaSttArchitecture { WHISPER, MOONSHINE, TRANSDUCER }
 
 object SherpaSttModelArchitecture {
     fun detect(directory: File): SherpaSttArchitecture? {
-        if (!directory.isDirectory || !File(directory, "tokens.txt").isFile) return null
+        if (!directory.isDirectory) return null
+        val tokens = SherpaTokenFiles.find(directory) ?: return null
+        if (!SherpaTokenFiles.isUsable(tokens)) return null
         val files = directory.walkTopDown().filter(File::isFile).toList()
         fun find(predicate: (String) -> Boolean) = files.firstOrNull { predicate(it.name.lowercase()) }
         val preprocess = find { it == "preprocess.onnx" }
