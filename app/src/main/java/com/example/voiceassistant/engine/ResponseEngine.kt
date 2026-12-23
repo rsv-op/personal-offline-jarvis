@@ -15,4 +15,6 @@ data class EngineResult(
     val requiresConfirmation: Boolean = false,
     val engineId: String = "",
     val error: Boolean = false,
+    /** True when the returned answer should be read aloud by the foreground service. */
+    val shouldSpeak: Boolean = false,
 )

@@ -8,7 +8,9 @@ data class ListenerUiState(
     val isRunning: Boolean = false,
     val isStarting: Boolean = false,
     val isCommandActive: Boolean = false,
+    val isCapturingSpeech: Boolean = false,
     val status: String = "Listener stopped",
+    val liveTranscript: String = "",
     val lastTranscript: String = "No command captured yet",
     val lastResponse: String = "Offline and ready",
     val lastTrigger: WakeTrigger? = null,
@@ -29,6 +31,12 @@ object ListenerStateStore {
     }
 
     fun setError(message: String) = update {
-        it.copy(isStarting = false, isCommandActive = false, status = "Needs attention", error = message)
+        it.copy(
+            isStarting = false,
+            isCommandActive = false,
+            isCapturingSpeech = false,
+            status = "Needs attention",
+            error = message,
+        )
     }
 }

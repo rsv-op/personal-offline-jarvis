@@ -48,7 +48,11 @@ class LocalModelAdapterEngine(
             )
         return try {
             val reply = backend.generate(commandText, modelPath).trim()
-            EngineResult(reply.ifBlank { "The local model returned no text." }, engineId = id)
+            EngineResult(
+                text = reply.ifBlank { "The local model returned no text." },
+                engineId = id,
+                shouldSpeak = true,
+            )
         } catch (error: Exception) {
             EngineResult(error.message ?: "Local model failed", false, engineId = id, error = true)
         }

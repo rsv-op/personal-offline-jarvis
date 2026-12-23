@@ -58,6 +58,37 @@ class ExecutionCoordinatorSpeechTest {
     }
 
     @Test
+    fun `a generated response can be read aloud through the guarded TTS path`() = runBlocking {
+        val spokenText = CompletableDeferred<String>()
+        val resumed = CompletableDeferred<Unit>()
+        val coordinator = ExecutionCoordinator(
+            lazyTtsEngine = lazy {
+                object : TtsEngine {
+                    override suspend fun speak(text: String) { spokenText.complete(text) }
+                    override fun stop() = Unit
+                    override fun shutdown() = Unit
+                }
+            },
+            actionExecutor = object : DeviceActionExecutor {
+                override suspend fun execute(intent: AppIntent) = Unit
+            },
+            eventDispatcher = { _ -> Unit },
+            speechMicrophoneGate = object : SpeechMicrophoneGate {
+                override suspend fun pauseForSpeech() = Unit
+                override suspend fun resumeAfterSpeech() { resumed.complete(Unit) }
+            },
+        )
+
+        try {
+            coordinator.speakResponse("Here is your local answer.")
+            assertEquals("Here is your local answer.", withTimeout(2_000L) { spokenText.await() })
+            withTimeout(2_000L) { resumed.await() }
+        } finally {
+            coordinator.shutdown()
+        }
+    }
+
+    @Test
     fun `microphone pause is released when TTS throws`() = runBlocking {
         val resumed = CompletableDeferred<Unit>()
         val gateCalls = CopyOnWriteArrayList<String>()
@@ -90,7 +121,7 @@ class ExecutionCoordinatorSpeechTest {
             withTimeout(2_000L) { resumed.await() }
 
             assertEquals(listOf("pause", "resume"), gateCalls.toList())
-            assertTrue(events.any { it is ExecutionEvent.OnError })
+            assertTrue(events.any { it is ExecutionEvent.OnSpeechSynthesisFailed })
         } finally {
             coordinator.shutdown()
         }

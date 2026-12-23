@@ -19,6 +19,7 @@ sealed interface ExecutionEvent {
     data object OnExecutionStarted : ExecutionEvent
     data object OnExecutionCompleted : ExecutionEvent
     data object OnSpeechSynthesisCompleted : ExecutionEvent
+    data class OnSpeechSynthesisFailed(val exception: Exception) : ExecutionEvent
     data class OnError(val exception: Exception) : ExecutionEvent
 }
 
@@ -95,6 +96,9 @@ class ExecutionCoordinator(
         speak("Okay, cancelling.")
     }
 
+    /** Reads an open-ended response aloud through the same guarded Android TTS path as actions. */
+    fun speakResponse(text: String) = speak(text)
+
     /** Stops playback without forcing a previously unused TTS engine to initialize. */
     fun stopActivePlayback() {
         synchronized(speechJobs) { speechJobs.toList().forEach { it.cancel() } }
@@ -123,7 +127,7 @@ class ExecutionCoordinator(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
-                    eventDispatcher(ExecutionEvent.OnError(error))
+                    eventDispatcher(ExecutionEvent.OnSpeechSynthesisFailed(error))
                 } finally {
                     if (pauseRequested) withContext(NonCancellable) {
                         runCatching { speechMicrophoneGate.resumeAfterSpeech() }

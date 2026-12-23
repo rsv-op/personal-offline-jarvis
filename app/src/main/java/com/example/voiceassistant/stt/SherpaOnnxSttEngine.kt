@@ -9,6 +9,13 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineStream
 import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineStream
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.EndpointConfig
+import com.k2fsa.sherpa.onnx.EndpointRule
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
@@ -16,12 +23,15 @@ import java.io.File
 import javax.inject.Inject
 import kotlin.math.sqrt
 
-/** On-demand sherpa offline recognizer supporting Whisper, Moonshine and transducer ONNX models. */
+/** On-demand Sherpa recognizer for offline models and streaming transducer partial decoding. */
 class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMemory) : SttEngine {
     private var modelDirectory: File? = null
     private var architecture: SherpaSttArchitecture? = null
     private var tokenFile: File? = null
     private var vad: Vad? = null
+    private var onlineRecognizer: OnlineRecognizer? = null
+    private var onlineStream: OnlineStream? = null
+    private var onlineInputFinished = false
     private val inputSamples = ArrayList<Short>(SAMPLE_RATE * 6)
     private val speechSamples = ArrayList<Float>(SAMPLE_RATE * 6)
     private var vadPending = ShortArray(0)
@@ -40,22 +50,72 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
             ?: throw IllegalArgumentException("No supported Whisper, Moonshine or transducer ONNX model found in $modelPath")
         val modelBytes = directory.walkTopDown().filter(File::isFile).sumOf(File::length)
         memoryBudget.refusalReason(modelBytes, headroomMultiplier = 1.5)?.let { throw IllegalStateException(it) }
+
         modelDirectory = directory
         architecture = detected
         tokenFile = tokens
-        val vadModel = File(directory, "silero_vad.onnx").takeIf { it.isFile && it.length() > 0L }
-        if (vadModel != null) {
-            val silero = SileroVadModelConfig.builder().setModel(vadModel.absolutePath)
-                .setThreshold(0.5f).setMinSilenceDuration(0.6f).setMinSpeechDuration(0.1f)
-                .setWindowSize(VAD_WINDOW_SAMPLES).setMaxSpeechDuration(30f).build()
-            vad = Vad(VadModelConfig.builder().setSileroVadModelConfig(silero)
-                .setSampleRate(SAMPLE_RATE).setNumThreads(1).setProvider("cpu").build())
+        try {
+            if (SherpaSttModelArchitecture.isStreamingTransducer(directory)) {
+                val onlineModel = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = requireModelFile(directory) {
+                            it.startsWith("encoder") && "-chunk-" in it && it.endsWith(".onnx")
+                        }.absolutePath,
+                        decoder = requireModelFile(directory) {
+                            it.startsWith("decoder") && "-chunk-" in it && it.endsWith(".onnx")
+                        }.absolutePath,
+                        joiner = requireModelFile(directory) {
+                            it.startsWith("joiner") && "-chunk-" in it && it.endsWith(".onnx")
+                        }.absolutePath,
+                    ),
+                    tokens = tokens.absolutePath,
+                    numThreads = ONLINE_NUM_THREADS,
+                    provider = "cpu",
+                    modelType = "zipformer2",
+                )
+                val config = OnlineRecognizerConfig(
+                    featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                    modelConfig = onlineModel,
+                    endpointConfig = EndpointConfig(
+                        rule1 = EndpointRule(false, ENDPOINT_SILENCE_SECONDS, 0f),
+                        rule2 = EndpointRule(true, ENDPOINT_SHORT_SILENCE_SECONDS, 0f),
+                        rule3 = EndpointRule(false, 0f, 20f),
+                    ),
+                    enableEndpoint = true,
+                    decodingMethod = "greedy_search",
+                    maxActivePaths = 4,
+                )
+                onlineRecognizer = OnlineRecognizer(config = config)
+                onlineStream = onlineRecognizer?.createStream()
+            } else {
+                val vadModel = File(directory, "silero_vad.onnx").takeIf { it.isFile && it.length() > 0L }
+                if (vadModel != null) {
+                    val silero = SileroVadModelConfig.builder().setModel(vadModel.absolutePath)
+                        .setThreshold(0.5f).setMinSilenceDuration(0.6f).setMinSpeechDuration(0.1f)
+                        .setWindowSize(VAD_WINDOW_SAMPLES).setMaxSpeechDuration(30f).build()
+                    vad = Vad(VadModelConfig.builder().setSileroVadModelConfig(silero)
+                        .setSampleRate(SAMPLE_RATE).setNumThreads(1).setProvider("cpu").build())
+                }
+            }
+        } catch (error: Throwable) {
+            release()
+            throw error
         }
     }
 
     @Synchronized
     override fun processAudio(audioData: ShortArray): Boolean {
         if (audioData.isEmpty()) return false
+        val streamingRecognizer = onlineRecognizer
+        val streamingStream = onlineStream
+        if (streamingRecognizer != null && streamingStream != null) {
+            streamingStream.acceptWaveform(audioData.toFloats(), SAMPLE_RATE)
+            while (streamingRecognizer.isReady(streamingStream)) {
+                streamingRecognizer.decode(streamingStream)
+            }
+            return streamingRecognizer.isEndpoint(streamingStream)
+        }
+
         inputSamples.addAll(audioData.toList())
         val detector = vad ?: return false
         val merged = ShortArray(vadPending.size + audioData.size)
@@ -82,7 +142,9 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
 
     @Synchronized override fun getPartialText(): String {
         check(modelDirectory != null) { "sherpa-onnx STT engine has not been initialized" }
-        return ""
+        val recognizer = onlineRecognizer ?: return ""
+        val stream = onlineStream ?: return ""
+        return recognizer.getResult(stream).text.orEmpty().trim()
     }
 
     @Synchronized
@@ -90,6 +152,20 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
         finalText?.let { return it }
         val directory = modelDirectory ?: error("sherpa-onnx STT engine has not been initialized")
         val modelKind = architecture ?: error("sherpa-onnx STT engine has not been initialized")
+        val streamingRecognizer = onlineRecognizer
+        val streamingStream = onlineStream
+        if (streamingRecognizer != null && streamingStream != null) {
+            if (!onlineInputFinished) {
+                streamingStream.inputFinished()
+                onlineInputFinished = true
+            }
+            while (streamingRecognizer.isReady(streamingStream)) {
+                streamingRecognizer.decode(streamingStream)
+            }
+            return streamingRecognizer.getResult(streamingStream).text.orEmpty().trim()
+                .also { finalText = it }
+        }
+
         val samples = if (vad != null) {
             vad?.flush()
             while (vad?.empty() == false) {
@@ -129,11 +205,22 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
         inputSamples.clear(); speechSamples.clear(); vadPending = ShortArray(0)
         lastSpeechSample = 0; sawSpeech = false; finalText = null
         vad?.reset()
+        val recognizer = onlineRecognizer
+        val stream = onlineStream
+        if (recognizer != null && stream != null) {
+            recognizer.reset(stream)
+            onlineInputFinished = false
+        }
     }
 
     @Synchronized override fun release() {
         runCatching { vad?.release() }
+        runCatching { onlineStream?.release() }
+        runCatching { onlineRecognizer?.release() }
         vad = null
+        onlineStream = null
+        onlineRecognizer = null
+        onlineInputFinished = false
         modelDirectory = null
         architecture = null
         tokenFile = null
@@ -179,7 +266,10 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
 
     private companion object {
         const val SAMPLE_RATE = 16_000
+        const val ONLINE_NUM_THREADS = 2
         const val VAD_WINDOW_SAMPLES = 512
         const val END_SILENCE_SECONDS = 0.6f
+        const val ENDPOINT_SILENCE_SECONDS = 0.7f
+        const val ENDPOINT_SHORT_SILENCE_SECONDS = 0.4f
     }
 }

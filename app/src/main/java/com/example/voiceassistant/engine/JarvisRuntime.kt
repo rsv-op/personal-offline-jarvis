@@ -56,7 +56,18 @@ object JarvisRuntime {
                         error = null,
                     )
                 }
-                ExecutionEvent.OnSpeechSynthesisCompleted -> Unit
+                ExecutionEvent.OnSpeechSynthesisCompleted -> ListenerStateStore.update {
+                    it.copy(
+                        status = if (it.isRunning) "Far-field listening · KWS only" else "Listener stopped",
+                        error = null,
+                    )
+                }
+                is ExecutionEvent.OnSpeechSynthesisFailed -> ListenerStateStore.update {
+                    it.copy(
+                        status = "Text-to-speech needs attention",
+                        error = event.exception.message ?: "Android system TTS failed",
+                    )
+                }
                 is ExecutionEvent.OnError -> ListenerStateStore.update {
                     it.copy(lastResponse = event.exception.message ?: "Action failed", error = event.exception.message)
                 }

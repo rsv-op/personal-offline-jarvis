@@ -46,6 +46,12 @@ class EngineSettings(context: Context) {
         )
     }
 
+    /** Pulls preference changes made by repositories that own a separate settings instance. */
+    @Synchronized
+    fun refresh() {
+        _selection.value = read()
+    }
+
     @Synchronized
     fun update(transform: (EngineSelection) -> EngineSelection) {
         val candidate = transform(read())

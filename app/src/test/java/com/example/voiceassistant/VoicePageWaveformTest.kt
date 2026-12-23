@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.example.voiceassistant.engine.EngineSelection
 import com.example.voiceassistant.engine.ListenerUiState
@@ -58,5 +59,60 @@ class VoicePageWaveformTest {
             .assertContentDescriptionEquals("Stop listening")
             .performClick()
         assertEquals(1, toggleCount)
+    }
+
+    @Test
+    fun `text to speech test control invokes the registered action`() {
+        var testTtsCount = 0
+        composeTestRule.setContent {
+            MaterialTheme {
+                VoicePage(
+                    listener = ListenerUiState(),
+                    selection = EngineSelection(),
+                    triggers = emptyList(),
+                    tokensFile = File("tokens.txt"),
+                    onToggleListener = {},
+                    onThreshold = {},
+                    onSaveTrigger = {},
+                    onDeleteTrigger = {},
+                    onTestFlashlight = {},
+                    onUnderstand = {},
+                    onCancelPending = {},
+                    onTestTts = { testTtsCount++ },
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithText("Test Text-to-Speech").assertIsDisplayed().performClick()
+        assertEquals(1, testTtsCount)
+    }
+
+    @Test
+    fun `live command transcript is visible while the microphone is capturing`() {
+        composeTestRule.setContent {
+            MaterialTheme {
+                VoicePage(
+                    listener = ListenerUiState(
+                        isRunning = true,
+                        isCommandActive = true,
+                        isCapturingSpeech = true,
+                        liveTranscript = "turn the light on",
+                    ),
+                    selection = EngineSelection(),
+                    triggers = emptyList(),
+                    tokensFile = File("tokens.txt"),
+                    onToggleListener = {},
+                    onThreshold = {},
+                    onSaveTrigger = {},
+                    onDeleteTrigger = {},
+                    onTestFlashlight = {},
+                    onUnderstand = {},
+                    onCancelPending = {},
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithText("Live transcript").assertIsDisplayed()
+        composeTestRule.onNodeWithText("turn the light on").assertIsDisplayed()
     }
 }

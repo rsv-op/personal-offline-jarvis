@@ -339,12 +339,23 @@ class WakeWordForegroundService : Service() {
         commandJob = scope.launch {
             val livePcmAvailable = settings.read().speechInputEngineId != "android-system"
             ListenerStateStore.update {
-                it.copy(isCommandActive = true, status = "JARVIS · capture one 5 s command", error = null)
+                it.copy(
+                    isCommandActive = true,
+                    isCapturingSpeech = true,
+                    liveTranscript = "",
+                    status = "JARVIS · capture one 5 s command",
+                    error = null,
+                )
             }
             if (!livePcmAvailable) runCatching { audioCapture.stop() }
             earcon.playWakeAcknowledgement()
             delay(180L)
             var transcript: String? = null
+            val onPartialTranscript: (String) -> Unit = { partial ->
+                partial.trim().takeIf(String::isNotBlank)?.let { visibleText ->
+                    ListenerStateStore.update { it.copy(liveTranscript = visibleText) }
+                }
+            }
             try {
                 val input = registry.createSpeechInputEngine()
                 speechEngine = input
@@ -352,9 +363,14 @@ class WakeWordForegroundService : Service() {
                     transcript = if (livePcmAvailable) {
                         val marker = audioCapture.currentFrameSequence()
                         val preRoll = audioCapture.preRollSnapshot()
-                        input.captureSingleCommand(5_000L, preRoll, audioCapture.liveFramesAfter(marker))
+                        input.captureSingleCommand(
+                            5_000L,
+                            preRoll,
+                            audioCapture.liveFramesAfter(marker),
+                            onPartialTranscript,
+                        )
                     } else {
-                        input.captureSingleCommand(5_000L)
+                        input.captureSingleCommand(5_000L, onPartialTranscript)
                     }
                 } finally {
                     // No recognizer remains resident while a response/model is running or when idle.
@@ -362,7 +378,11 @@ class WakeWordForegroundService : Service() {
                     speechEngine = null
                 }
                 ListenerStateStore.update {
-                    it.copy(lastTranscript = transcript ?: "No speech detected")
+                    it.copy(
+                        isCapturingSpeech = false,
+                        lastTranscript = transcript ?: "No speech detected",
+                        liveTranscript = transcript ?: it.liveTranscript,
+                    )
                 }
                 if (transcript.isNullOrBlank()) {
                     ListenerStateStore.update { it.copy(lastResponse = "No command heard. Try again.") }
@@ -377,6 +397,7 @@ class WakeWordForegroundService : Service() {
                             error = if (result.error) result.text else null,
                         )
                     }
+                    if (result.shouldSpeak) coordinator.speakResponse(result.text)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -393,10 +414,29 @@ class WakeWordForegroundService : Service() {
                     if (listening) {
                         if (!livePcmAvailable) runCatching { audioCapture.start() }
                         ListenerStateStore.update {
-                            it.copy(isCommandActive = false, status = "Far-field listening · KWS only")
+                            it.copy(
+                                isCommandActive = false,
+                                isCapturingSpeech = false,
+                                lastTranscript = if (transcript == null && it.liveTranscript.isNotBlank()) {
+                                    it.liveTranscript
+                                } else {
+                                    it.lastTranscript
+                                },
+                                status = "Far-field listening · KWS only",
+                            )
                         }
                     } else {
-                        ListenerStateStore.update { it.copy(isCommandActive = false) }
+                        ListenerStateStore.update {
+                            it.copy(
+                                isCommandActive = false,
+                                isCapturingSpeech = false,
+                                lastTranscript = if (transcript == null && it.liveTranscript.isNotBlank()) {
+                                    it.liveTranscript
+                                } else {
+                                    it.lastTranscript
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -464,6 +504,7 @@ class WakeWordForegroundService : Service() {
                         isRunning = false,
                         isStarting = false,
                         isCommandActive = false,
+                        isCapturingSpeech = false,
                         status = "Listener stopped",
                         audioLevelDb = -60f,
                     )
