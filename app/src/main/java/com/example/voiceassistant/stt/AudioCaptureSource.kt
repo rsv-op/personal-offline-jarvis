@@ -91,7 +91,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
     }
 
     /** Releases AudioRecord until this caller removes its independent pause reason. */
-    suspend fun pauseCapture(reason: CapturePauseReason) = lifecycleMutex.withLock {
+    internal suspend fun pauseCapture(reason: CapturePauseReason) = lifecycleMutex.withLock {
         pauseTracker.pause(reason)
         unregisterRouteCallback()
         stopRecorderLocked()
@@ -99,7 +99,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
     }
 
     /** Restarts capture only after every active pause reason has been cleared. */
-    suspend fun resumeCapture(reason: CapturePauseReason) = lifecycleMutex.withLock {
+    internal suspend fun resumeCapture(reason: CapturePauseReason) = lifecycleMutex.withLock {
         pauseTracker.resume(reason)
         if (pauseTracker.shouldCapture(captureRequested) && recorder == null && captureJob?.isActive != true) {
             startRecorderLocked()
