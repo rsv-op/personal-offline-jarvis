@@ -56,36 +56,62 @@ class SherpaOnnxSttEngine @Inject constructor(private val memoryBudget: DeviceMe
         tokenFile = tokens
         try {
             if (SherpaSttModelArchitecture.isStreamingTransducer(directory)) {
-                val onlineModel = OnlineModelConfig(
-                    transducer = OnlineTransducerModelConfig(
-                        encoder = requireModelFile(directory) {
-                            it.startsWith("encoder") && "-chunk-" in it && it.endsWith(".onnx")
-                        }.absolutePath,
-                        decoder = requireModelFile(directory) {
-                            it.startsWith("decoder") && "-chunk-" in it && it.endsWith(".onnx")
-                        }.absolutePath,
-                        joiner = requireModelFile(directory) {
-                            it.startsWith("joiner") && "-chunk-" in it && it.endsWith(".onnx")
-                        }.absolutePath,
-                    ),
-                    tokens = tokens.absolutePath,
-                    numThreads = ONLINE_NUM_THREADS,
-                    provider = "cpu",
-                    modelType = "zipformer2",
-                )
-                val config = OnlineRecognizerConfig(
-                    featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
-                    modelConfig = onlineModel,
-                    endpointConfig = EndpointConfig(
-                        rule1 = EndpointRule(false, ENDPOINT_SILENCE_SECONDS, 0f),
-                        rule2 = EndpointRule(true, ENDPOINT_SHORT_SILENCE_SECONDS, 0f),
-                        rule3 = EndpointRule(false, 0f, 20f),
-                    ),
-                    enableEndpoint = true,
-                    decodingMethod = "greedy_search",
-                    maxActivePaths = 4,
-                )
-                onlineRecognizer = OnlineRecognizer(config = config)
+                val onlineModel = OnlineModelConfig.builder()
+                    .setTransducer(
+                        OnlineTransducerModelConfig.builder()
+                            .setEncoder(requireModelFile(directory) {
+                                it.startsWith("encoder") && "-chunk-" in it && it.endsWith(".onnx")
+                            }.absolutePath)
+                            .setDecoder(requireModelFile(directory) {
+                                it.startsWith("decoder") && "-chunk-" in it && it.endsWith(".onnx")
+                            }.absolutePath)
+                            .setJoiner(requireModelFile(directory) {
+                                it.startsWith("joiner") && "-chunk-" in it && it.endsWith(".onnx")
+                            }.absolutePath)
+                            .build(),
+                    )
+                    .setTokens(tokens.absolutePath)
+                    .setNumThreads(ONLINE_NUM_THREADS)
+                    .setProvider("cpu")
+                    .setModelType("zipformer2")
+                    .build()
+                val endpointConfig = EndpointConfig.builder()
+                    .setRule1(
+                        EndpointRule.builder()
+                            .setMustContainNonSilence(false)
+                            .setMinTrailingSilence(ENDPOINT_SILENCE_SECONDS)
+                            .setMinUtteranceLength(0f)
+                            .build(),
+                    )
+                    .setRule2(
+                        EndpointRule.builder()
+                            .setMustContainNonSilence(true)
+                            .setMinTrailingSilence(ENDPOINT_SHORT_SILENCE_SECONDS)
+                            .setMinUtteranceLength(0f)
+                            .build(),
+                    )
+                    .setRule3(
+                        EndpointRule.builder()
+                            .setMustContainNonSilence(false)
+                            .setMinTrailingSilence(0f)
+                            .setMinUtteranceLength(20f)
+                            .build(),
+                    )
+                    .build()
+                val config = OnlineRecognizerConfig.builder()
+                    .setFeatureConfig(
+                        FeatureConfig.builder()
+                            .setSampleRate(SAMPLE_RATE)
+                            .setFeatureDim(80)
+                            .build(),
+                    )
+                    .setOnlineModelConfig(onlineModel)
+                    .setEndpointConfig(endpointConfig)
+                    .setEnableEndpoint(true)
+                    .setDecodingMethod("greedy_search")
+                    .setMaxActivePaths(4)
+                    .build()
+                onlineRecognizer = OnlineRecognizer(config)
                 onlineStream = onlineRecognizer?.createStream()
             } else {
                 val vadModel = File(directory, "silero_vad.onnx").takeIf { it.isFile && it.length() > 0L }
