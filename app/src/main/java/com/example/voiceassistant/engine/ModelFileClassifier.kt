@@ -8,6 +8,7 @@ object ModelFileClassifier {
         val lower = name.lowercase(Locale.ROOT)
         return when {
             lower == "keywords.txt" -> ModelFileKind.KEYWORDS
+            lower.endsWith(".zip") -> ModelFileKind.SHERPA_ARCHIVE
             lower.endsWith(".bin") -> ModelFileKind.WHISPER_BIN
             lower.endsWith(".gguf") -> ModelFileKind.GGUF
             lower.endsWith(".litertlm") -> ModelFileKind.LITE_RT_LM

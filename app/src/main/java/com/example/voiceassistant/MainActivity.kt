@@ -821,7 +821,7 @@ private fun ModelsPage(
                 Panel {
                     SectionTitle("No compatible files listed")
                     Text(
-                        "Link an extracted model folder. The scanner finds .onnx, .litertlm, .tflite, .gguf and keywords.txt up to three folders deep.",
+                        "Link an extracted model folder or pull a Sherpa-ONNX .zip / Whisper.cpp .bin archive. The scanner finds .onnx, .zip, .bin, .litertlm, .tflite, .gguf and keywords.txt up to three folders deep.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
