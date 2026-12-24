@@ -6,7 +6,9 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import com.example.voiceassistant.generation.llama.LlamaModelStore
+import com.example.voiceassistant.stt.SherpaOnnxModelStore
 import com.example.voiceassistant.stt.SherpaSttModelArchitecture
+import com.example.voiceassistant.stt.SherpaTokenFiles
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -14,7 +16,8 @@ import kotlinx.coroutines.withContext
 enum class ModelFileKind(val label: String) {
     KWS_ONNX("KWS model part"),
     STT_ONNX("STT model part"),
-    WHISPER_BIN("Whisper.cpp model"),
+    SHERPA_ARCHIVE("Sherpa-ONNX .zip archive"),
+    WHISPER_BIN("Whisper.cpp model (.bin)"),
     KEYWORDS("Wake phrases"),
     GGUF("llama.cpp model"),
     LITE_RT_LM("LiteRT-LM model"),
@@ -96,7 +99,7 @@ class ModelFolderRepository(private val context: Context) {
         val root = linkedRoot() ?: throw IllegalStateException("Select a device folder first")
         val originalName = displayName(sourceUri) ?: "imported-model"
         require(kindOf(originalName, emptySet()) != null || originalName.endsWith(".onnx", true)) {
-            "Choose .onnx, .bin, .litertlm, .tflite, .gguf or keywords.txt"
+            "Choose .onnx, .zip (Sherpa-ONNX), .bin (Whisper.cpp), .litertlm, .tflite, .gguf or keywords.txt"
         }
         val safeName = originalName.replace(Regex("[^A-Za-z0-9._() -]"), "_").take(120).ifBlank { "model-file" }
         val uniqueName = uniqueName(root, safeName)
@@ -169,6 +172,12 @@ class ModelFolderRepository(private val context: Context) {
                     isKws,
                 )
             }
+            ModelFileKind.SHERPA_ARCHIVE -> {
+                val path = SherpaOnnxModelStore(appContext).importModelArchive(Uri.parse(item.uri))
+                settings.update { it.copy(activeSttDirectory = path, speechInputEngineId = "sherpa-command") }
+                markActive("stt", item.uri)
+                ActivationResult("${item.name} imported and activated for Sherpa-ONNX speech input.", false)
+            }
             ModelFileKind.WHISPER_BIN -> {
                 val directory = privateDirectory("stt-whisper")
                 val target = File(directory, "whisper-model.bin")
@@ -203,14 +212,21 @@ class ModelFolderRepository(private val context: Context) {
 
     private fun copySherpaFamily(parent: DocumentFile, target: File, includeKeywords: Boolean) {
         val children = parent.listFiles()
+        val tokenFileName = SherpaTokenFiles.selectTokenFileName(
+            children.filter { it.isFile }.mapNotNull(DocumentFile::getName),
+        )
         children.forEach { child ->
             val name = child.name ?: return@forEach
-            val required = name == "tokens.txt" ||
+            val isTokenFile = child.isFile && name == tokenFileName
+            val required = isTokenFile ||
                 (includeKeywords && name == "keywords.txt") || name.endsWith(".onnx", ignoreCase = true)
-            if (child.isFile && required) copyDocument(child, File(target, name))
+            if (child.isFile && required) {
+                val destinationName = if (isTokenFile) "tokens.txt" else name
+                copyDocument(child, File(target, destinationName))
+            }
         }
         val tokens = File(target, "tokens.txt")
-        require(tokens.isFile && tokens.length() > 0) { "The model folder has no non-empty tokens.txt" }
+        require(SherpaTokenFiles.isUsable(tokens)) { "The model folder has no non-empty tokens.txt" }
         if (includeKeywords) {
             listOf("encoder-", "decoder-", "joiner-").forEach { prefix ->
                 require(target.listFiles()?.any { it.name.startsWith(prefix) && it.length() > 0 } == true) {
@@ -275,7 +291,8 @@ class ModelFolderRepository(private val context: Context) {
 
     private fun isActive(item: ModelFileItem): Boolean = when (item.kind) {
         ModelFileKind.KWS_ONNX -> activationPrefs.getString("kws", null) == item.uri
-        ModelFileKind.STT_ONNX, ModelFileKind.WHISPER_BIN -> activationPrefs.getString("stt", null) == item.uri
+        ModelFileKind.STT_ONNX, ModelFileKind.SHERPA_ARCHIVE, ModelFileKind.WHISPER_BIN ->
+            activationPrefs.getString("stt", null) == item.uri
         ModelFileKind.KEYWORDS -> activationPrefs.getString("keywords", null) == item.uri
         else -> activationPrefs.getString("local", null) == item.uri
     }

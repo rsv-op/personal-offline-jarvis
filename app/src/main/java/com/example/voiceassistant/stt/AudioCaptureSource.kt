@@ -62,6 +62,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
     fun liveFramesAfter(sequence: Long): Flow<ShortArray> = timestampedFrames
         .filter { it.sequence > sequence }.map { it.samples }
     private val lifecycleMutex = Mutex()
+    private val pauseTracker = CapturePauseTracker()
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var captureRequested = false
     private var captureJob: Job? = null
@@ -75,7 +76,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
 
     suspend fun start() = lifecycleMutex.withLock {
         captureRequested = true
-        if (captureJob?.isActive == true || handoffJob?.isActive == true) return@withLock
+        if (!pauseTracker.shouldCapture(captureRequested) || captureJob?.isActive == true) return@withLock
         startRecorderLocked()
     }
 
@@ -83,28 +84,43 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
         captureRequested = false
         handoffJob?.cancel()
         handoffJob = null
+        pauseTracker.clear()
         unregisterRouteCallback()
         stopRecorderLocked()
         _levelDb.value = -60f
     }
 
+    /** Releases AudioRecord until this caller removes its independent pause reason. */
+    internal suspend fun pauseCapture(reason: CapturePauseReason) = lifecycleMutex.withLock {
+        pauseTracker.pause(reason)
+        unregisterRouteCallback()
+        stopRecorderLocked()
+        _levelDb.value = -60f
+    }
+
+    /** Restarts capture only after every active pause reason has been cleared. */
+    internal suspend fun resumeCapture(reason: CapturePauseReason) = lifecycleMutex.withLock {
+        pauseTracker.resume(reason)
+        if (pauseTracker.shouldCapture(captureRequested) && recorder == null && captureJob?.isActive != true) {
+            startRecorderLocked()
+        }
+    }
+
     /**
-     * Stops and releases AudioRecord so Gemini/Device AI can open the microphone, then restores
-     * only this KWS capture after [durationMs]. No STT or assistant audio enters the KWS stream.
+     * Stops and releases AudioRecord so the device assistant can open the microphone, then
+     * removes only the handoff pause after [durationMs]. Other pauses remain in effect.
      */
     suspend fun pauseCaptureForAssistantHandoff(durationMs: Long = 4_000L) {
         require(durationMs > 0) { "Handoff duration must be positive" }
         lifecycleMutex.withLock {
             handoffJob?.cancel()
+            pauseTracker.pause(CapturePauseReason.ASSISTANT_HANDOFF)
             unregisterRouteCallback()
             stopRecorderLocked()
+            _levelDb.value = -60f
             handoffJob = scope.launch {
                 delay(durationMs)
-                lifecycleMutex.withLock {
-                    if (captureRequested && isActive) {
-                        runCatching { startRecorderLocked() }.onFailure { _errors.emit(it) }
-                    }
-                }
+                resumeCapture(CapturePauseReason.ASSISTANT_HANDOFF)
             }
         }
     }
@@ -188,7 +204,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
     private fun restartForRouteChange() {
         scope.launch {
             lifecycleMutex.withLock {
-                if (captureRequested && recorder != null && handoffJob?.isActive != true) {
+                if (pauseTracker.shouldCapture(captureRequested) && recorder != null) {
                     runCatching {
                         stopRecorderLocked()
                         startRecorderLocked()
@@ -262,6 +278,7 @@ class AudioCaptureSource @Inject constructor(@ApplicationContext private val con
 
     fun close() {
         captureRequested = false
+        pauseTracker.clear()
         unregisterRouteCallback()
         handoffJob?.cancel()
         captureJob?.cancel()

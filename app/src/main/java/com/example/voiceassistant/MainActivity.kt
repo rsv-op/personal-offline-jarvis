@@ -65,6 +65,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -77,6 +78,7 @@ import com.example.voiceassistant.engine.ActivationResult
 import com.example.voiceassistant.engine.EngineSelection
 import com.example.voiceassistant.engine.EngineSettings
 import com.example.voiceassistant.engine.FlashlightExecutor
+import com.example.voiceassistant.engine.JarvisRuntime
 import com.example.voiceassistant.engine.ListenerStateStore
 import com.example.voiceassistant.engine.ListenerUiState
 import com.example.voiceassistant.engine.ModelFileItem
@@ -90,6 +92,7 @@ import com.example.voiceassistant.engine.TriggerConfigRepository.AssignedAction
 import com.example.voiceassistant.engine.TriggerConfigRepository.ActionType
 import com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction
 import com.example.voiceassistant.engine.TriggerConfigRepository.Sensitivity
+import com.example.voiceassistant.ui.VoiceWaveform
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.window.Dialog
@@ -169,6 +172,7 @@ class MainActivity : ComponentActivity() {
                     onSaveTrigger = ::saveTrigger,
                     onDeleteTrigger = ::deleteTrigger,
                     onTestFlashlight = ::testFlashlight,
+                    onTestTts = ::testTts,
                     onUnderstand = { sendServiceAction(WakeWordForegroundService.ACTION_UNDERSTAND) },
                     onCancelPending = { sendServiceAction(WakeWordForegroundService.ACTION_CANCEL_PENDING) },
                     onEngineSelection = ::changeEngine,
@@ -177,6 +181,7 @@ class MainActivity : ComponentActivity() {
                     onActivate = ::activateModel,
                     onUseBundled = {
                         repository.useBundledKws()
+                        settings.refresh()
                         lifecycleScope.launch { modelFiles.value = repository.listFiles() }
                         if (listener.isRunning) sendServiceAction(WakeWordForegroundService.ACTION_RECONFIGURE)
                         notice.value = "Bundled KWS model selected."
@@ -191,6 +196,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (ListenerStateStore.state.value.isRunning) {
+            sendServiceAction(WakeWordForegroundService.ACTION_RESUME_AFTER_EXTERNAL_APP)
+        }
         if (::repository.isInitialized && settings.read().linkedTreeUri != null) {
             lifecycleScope.launch {
                 runCatching { repository.listFiles() }
@@ -322,6 +330,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun testTts() {
+        val message = "JARVIS text-to-speech is ready."
+        ListenerStateStore.update {
+            it.copy(status = "Testing Android text-to-speech…", lastResponse = message, error = null)
+        }
+        JarvisRuntime.get(this).executionCoordinator.speakResponse(message)
+    }
+
     private fun activateModel(item: ModelFileItem) {
         runModelOperation("Activating ${item.name}…") {
             val result: ActivationResult = repository.activate(item)
@@ -340,6 +356,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 notice.value = operation()
+                settings.refresh()
             } catch (error: Exception) {
                 notice.value = error.message ?: "Model operation failed"
             } finally {
@@ -382,6 +399,7 @@ private fun JarvisApp(
     onSaveTrigger: (Trigger) -> Unit,
     onDeleteTrigger: (Trigger) -> Unit,
     onTestFlashlight: () -> Unit,
+    onTestTts: () -> Unit,
     onUnderstand: () -> Unit,
     onCancelPending: () -> Unit,
     onEngineSelection: (String?, String?, String?) -> Unit,
@@ -431,7 +449,7 @@ private fun JarvisApp(
             HorizontalPager(state = pager, modifier = Modifier.fillMaxSize()) { page ->
                 if (page == 0) VoicePage(
                     listener, selection, triggers, tokensFile, onToggleListener, onThreshold,
-                    onSaveTrigger, onDeleteTrigger, onTestFlashlight, onUnderstand, onCancelPending,
+                    onSaveTrigger, onDeleteTrigger, onTestFlashlight, onUnderstand, onCancelPending, onTestTts,
                 ) else ModelsPage(
                     selection, files, isBusy, onEngineSelection, onSelectFolder,
                     onPullFile, onActivate, onUseBundled, onBridgeChange,
@@ -442,7 +460,7 @@ private fun JarvisApp(
 }
 
 @Composable
-private fun VoicePage(
+internal fun VoicePage(
     listener: ListenerUiState,
     selection: EngineSelection,
     triggers: List<Trigger>,
@@ -454,17 +472,50 @@ private fun VoicePage(
     onTestFlashlight: () -> Unit,
     onUnderstand: () -> Unit,
     onCancelPending: () -> Unit,
+    onTestTts: () -> Unit = {},
 ) {
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().testTag("VoicePageList"),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            StatusCard(listener)
+            VoiceWaveform(
+                levelDb = listener.audioLevelDb,
+                isListening = listener.isRunning,
+                onClick = onToggleListener,
+                modifier = Modifier.fillMaxWidth(),
+            )
             Spacer(Modifier.height(12.dp))
+            StatusCard(listener)
+        }
+        item {
+            ReadoutCard(
+                title = if (listener.isCapturingSpeech) "Live transcript" else "Last transcript",
+                text = if (listener.isCapturingSpeech) {
+                    listener.liveTranscript.ifBlank { "Listening for words…" }
+                } else {
+                    listener.lastTranscript
+                },
+            )
+        }
+        item {
+            Text(
+                "Live partial words need Android on-device STT or a streaming Sherpa Zipformer; Whisper.cpp .bin and non-streaming Sherpa models show the final text after capture.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        item {
             Button(onClick = onToggleListener, modifier = Modifier.fillMaxWidth(), enabled = !listener.isStarting) {
                 Text(if (listener.isRunning) "Stop Far-Field Listener" else "Start Far-Field Listener")
+            }
+            OutlinedButton(
+                onClick = onTestTts,
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !listener.isCommandActive,
+            ) {
+                Text("Test Text-to-Speech")
             }
         }
         item {
@@ -553,7 +604,6 @@ private fun VoicePage(
                 }
             }
         }
-        item { ReadoutCard("Last transcript", listener.lastTranscript) }
         item { ReadoutCard("Last response", listener.lastResponse) }
         if (listener.error != null) item { ReadoutCard("Needs attention", listener.error, error = true) }
         item {
@@ -758,6 +808,11 @@ private fun ModelsPage(
                 EngineDropdown("Response Engine", selection.responseEngineId, responses, !isBusy) {
                     onEngineSelection(null, null, it)
                 }
+                Text(
+                    "For open-ended answers, pull a local .gguf model into the linked folder and Activate it; JARVIS will select the local response engine. Answers are shown in Last response and spoken with Android Text-to-Speech. Install an offline voice in Android Settings → Text-to-speech for fully offline speech.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         }
         if (BuildConfig.BRIDGE_ENABLED) {
@@ -810,7 +865,7 @@ private fun ModelsPage(
                 Panel {
                     SectionTitle("No compatible files listed")
                     Text(
-                        "Link an extracted model folder. The scanner finds .onnx, .litertlm, .tflite, .gguf and keywords.txt up to three folders deep.",
+                        "Link an extracted Sherpa model folder (extract the official .tar.bz2 first) or pull a Sherpa-ONNX .zip / Whisper.cpp .bin. The scanner finds .onnx, .zip, .bin, .gguf, .litertlm, .tflite and keywords.txt up to three folders deep.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }

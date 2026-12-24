@@ -47,31 +47,37 @@ https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-s
 The full list is at
 <https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-transducer/zipformer-transducer-models.html>.
 
-1. In JARVIS tap **Import model .zip** and pick the archive. The app unzips it itself
-   (Android's Files app cannot), validates it, and copies it into private storage, so
-   nothing else on the phone can read it.
-   *Already extracted the archive on a computer?* Use **Import model folder** instead.
-   After a good import the status line reports the model size. A missing or `0 MB` size
-   means the import did not land, and the assistant refuses to listen with an incomplete
-   model rather than failing later.
+1. In JARVIS open **Models & Folder** and tap **Select Device Folder**. For a real `.zip`, use
+   **Pull File to Folder**, then tap **Activate** on the Sherpa archive. The app extracts and
+   validates it before copying it to private storage.
+2. The official Sherpa release linked above is `.tar.bz2`, not `.zip`. Extract it with an
+   archive utility first, then select the folder containing `tokens.txt` and the encoder,
+   decoder, and joiner `.onnx` files. Tap **Activate** on one of the listed `.onnx` files.
+   Do not rename `.tar.bz2` to `.zip`.
 
-The importer checks that the archive really contains a streaming Zipformer
-(`tokens.txt` plus `encoder-*.onnx`, `decoder-*.onnx` and `joiner-*.onnx`, and at least
-1 MiB of data), so a truncated or unrelated download is refused with a reason instead of
-failing later at the orb.
+The model files must be together in the same model folder. A valid streaming Zipformer
+contains a non-empty token vocabulary plus `encoder-*.onnx`, `decoder-*.onnx`, and
+`joiner-*.onnx`. A streaming Zipformer yields partial transcripts as you speak; JARVIS shows
+them in **Live transcript** and keeps the final text in **Last transcript**. Android on-device
+STT can also provide platform partial results. Whisper.cpp `.bin` and non-streaming Sherpa
+models show the final transcript after capture because those recognizers do not decode partials.
 
 For spoken replies to stay offline, install an on-device TTS voice in
 **Settings → System → Languages & input → Text-to-speech** and pick an offline voice.
+Open-ended answers from the local reply model are shown in **Last response** and spoken
+through that Android TTS voice.
 
 ## 3. Give it a brain (optional, 0.5–4 GB)
 
-**Import local reply model** accepts a **`.gguf`** file. Without one, every command still
-works and open-ended questions get a short, honest, built-in answer instead of a
-pre-empt. The model is chosen for your phone's memory — the app shows a recommendation
-("Tiny / Small / Medium") based on how much RAM is free.
+For open-ended local answers, place a **`.gguf`** reply model in the linked device folder
+and tap **Activate**. This selects **Activated local model** as the response engine. Device
+commands continue through the deterministic safety/confirmation path and are never sent to
+the reply model. Without a `.gguf`, commands still work and open-ended questions use the
+built-in fallback answer.
 
-There is **no downloader**: the app has no `INTERNET` permission, so a model can only
-arrive as a file you pick yourself.
+The model is chosen for your phone's memory — the app shows a recommendation ("Tiny / Small
+/ Medium") based on how much RAM is free. There is **no downloader**: the offline APK has no
+`INTERNET` permission, so a model must be downloaded elsewhere and imported as a file.
 
 | Model size | Parameters | Free RAM needed (2.5× headroom) |
 | --- | --- | --- |

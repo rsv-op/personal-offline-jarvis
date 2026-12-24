@@ -33,12 +33,26 @@ class SherpaOnnxCommandEngine(
     @Volatile private var recorder: AudioRecord? = null
     @Volatile private var cancelled = false
 
-    override suspend fun captureSingleCommand(timeoutMs: Long): String? = withContext(Dispatchers.IO) {
+    override suspend fun captureSingleCommand(timeoutMs: Long): String? =
+        captureSingleCommand(timeoutMs, onPartialTranscript = {})
+
+    override suspend fun captureSingleCommand(
+        timeoutMs: Long,
+        onPartialTranscript: (String) -> Unit,
+    ): String? = withContext(Dispatchers.IO) {
         val modelPath = requireModelPath()
         requireMicPermission()
         cancelled = false
         val stt = newStt()
         var audioRecord: AudioRecord? = null
+        var lastPartial = ""
+        fun publishPartial() {
+            val partial = stt.getPartialText().trim()
+            if (partial.isNotBlank() && partial != lastPartial) {
+                lastPartial = partial
+                onPartialTranscript(partial)
+            }
+        }
         try {
             stt.initialize(modelPath)
             val minBuffer = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -55,10 +69,14 @@ class SherpaOnnxCommandEngine(
                 val count = audioRecord.read(frame, 0, frame.size, AudioRecord.READ_BLOCKING)
                 if (count > 0) {
                     val pcm = PcmRmsNormalizer.normalize(if (count == frame.size) frame else frame.copyOf(count))
-                    if (stt.processAudio(pcm)) break
+                    val endpoint = stt.processAudio(pcm)
+                    publishPartial()
+                    if (endpoint) break
                 } else if (count < 0) throw IllegalStateException("Command microphone read failed: $count")
             }
-            stt.getFinalText().trim().ifBlank { null }
+            stt.getFinalText().trim().also { final ->
+                if (final.isNotBlank() && final != lastPartial) onPartialTranscript(final)
+            }.ifBlank { null }
         } finally {
             recorder = null
             runCatching { if (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) audioRecord.stop() }
@@ -71,17 +89,42 @@ class SherpaOnnxCommandEngine(
         timeoutMs: Long,
         preRoll: ShortArray,
         liveFrames: Flow<ShortArray>,
+    ): String? = captureSingleCommand(timeoutMs, preRoll, liveFrames, onPartialTranscript = {})
+
+    override suspend fun captureSingleCommand(
+        timeoutMs: Long,
+        preRoll: ShortArray,
+        liveFrames: Flow<ShortArray>,
+        onPartialTranscript: (String) -> Unit,
     ): String? = withContext(Dispatchers.IO) {
         val modelPath = requireModelPath()
         cancelled = false
         val stt = newStt()
+        var lastPartial = ""
+        fun publishPartial() {
+            val partial = stt.getPartialText().trim()
+            if (partial.isNotBlank() && partial != lastPartial) {
+                lastPartial = partial
+                onPartialTranscript(partial)
+            }
+        }
         try {
             stt.initialize(modelPath)
-            if (preRoll.isNotEmpty()) stt.processAudio(preRoll)
-            withTimeoutOrNull(timeoutMs.coerceIn(1_000L, 15_000L)) {
-                liveFrames.takeWhile { frame -> !cancelled && !stt.processAudio(frame) }.collect { }
+            if (preRoll.isNotEmpty()) {
+                stt.processAudio(preRoll)
+                publishPartial()
             }
-            stt.getFinalText().trim().ifBlank { null }
+            withTimeoutOrNull(timeoutMs.coerceIn(1_000L, 15_000L)) {
+                liveFrames.takeWhile { frame ->
+                    if (cancelled) return@takeWhile false
+                    val endpoint = stt.processAudio(frame)
+                    publishPartial()
+                    !cancelled && !endpoint
+                }.collect { }
+            }
+            stt.getFinalText().trim().also { final ->
+                if (final.isNotBlank() && final != lastPartial) onPartialTranscript(final)
+            }.ifBlank { null }
         } finally {
             stt.release()
         }

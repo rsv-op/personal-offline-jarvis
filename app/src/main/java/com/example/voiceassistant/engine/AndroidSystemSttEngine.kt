@@ -24,7 +24,13 @@ class AndroidSystemSttEngine(context: Context) : SpeechInputEngine {
     private var recognizer: SpeechRecognizer? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    override suspend fun captureSingleCommand(timeoutMs: Long): String? = withTimeoutOrNull(timeoutMs) {
+    override suspend fun captureSingleCommand(timeoutMs: Long): String? =
+        captureSingleCommand(timeoutMs, onPartialTranscript = {})
+
+    override suspend fun captureSingleCommand(
+        timeoutMs: Long,
+        onPartialTranscript: (String) -> Unit,
+    ): String? = withTimeoutOrNull(timeoutMs) {
         withContext(Dispatchers.Main) {
             suspendCancellableCoroutine { continuation ->
                 if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
@@ -52,6 +58,7 @@ class AndroidSystemSttEngine(context: Context) : SpeechInputEngine {
                     override fun onResults(results: Bundle?) {
                         val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()?.trim()
+                        text?.takeIf(String::isNotBlank)?.let(onPartialTranscript)
                         finish(text?.ifBlank { null })
                     }
                     override fun onError(error: Int) {
@@ -66,7 +73,10 @@ class AndroidSystemSttEngine(context: Context) : SpeechInputEngine {
                     override fun onRmsChanged(rmsdB: Float) = Unit
                     override fun onBufferReceived(buffer: ByteArray?) = Unit
                     override fun onEndOfSpeech() = Unit
-                    override fun onPartialResults(partialResults: Bundle?) = Unit
+                    override fun onPartialResults(partialResults: Bundle?) {
+                        partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                            ?.firstOrNull()?.trim()?.takeIf(String::isNotBlank)?.let(onPartialTranscript)
+                    }
                     override fun onEvent(eventType: Int, params: Bundle?) = Unit
                 })
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {

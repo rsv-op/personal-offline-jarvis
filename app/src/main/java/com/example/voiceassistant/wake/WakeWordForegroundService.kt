@@ -27,7 +27,9 @@ import com.example.voiceassistant.engine.KwsAssetInstaller
 import com.example.voiceassistant.engine.ListenerStateStore
 import com.example.voiceassistant.engine.SpeechInputEngine
 import com.example.voiceassistant.engine.WakeWordEngine
+import com.example.voiceassistant.execution.SpeechMicrophoneGate
 import com.example.voiceassistant.stt.AudioCaptureSource
+import com.example.voiceassistant.stt.CapturePauseReason
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -67,6 +69,10 @@ class WakeWordForegroundService : Service() {
         settings = EngineSettings(this)
         registry = EngineRegistry(this)
         audioCapture = AudioCaptureSource(this)
+        JarvisRuntime.get(this).setSpeechMicrophoneGate(object : SpeechMicrophoneGate {
+            override suspend fun pauseForSpeech() = audioCapture.pauseCapture(CapturePauseReason.TTS_PLAYBACK)
+            override suspend fun resumeAfterSpeech() = audioCapture.resumeCapture(CapturePauseReason.TTS_PLAYBACK)
+        })
         assets = KwsAssetInstaller(this)
         triggerConfigs = com.example.voiceassistant.engine.TriggerConfigRepository(this)
         dispatcher = WakeWordDispatcher(
@@ -111,6 +117,22 @@ class WakeWordForegroundService : Service() {
             ACTION_RELOAD_KEYWORDS -> scope.launch { lifecycleMutex.withLock { refreshKeywordsLocked() } }
             ACTION_RECONFIGURE -> scope.launch {
                 lifecycleMutex.withLock { if (listening) restartWakeEngineLocked() }
+            }
+            ACTION_RESUME_AFTER_EXTERNAL_APP -> {
+                if (listening) {
+                    scope.launch {
+                        runCatching { audioCapture.resumeCapture(CapturePauseReason.EXTERNAL_APP) }
+                            .onSuccess {
+                                ListenerStateStore.update {
+                                    it.copy(status = "Far-field listening · KWS only", error = null)
+                                }
+                                updateNotification("Listening offline · STT and LLM unloaded")
+                            }
+                            .onFailure { ListenerStateStore.setError(it.message ?: "Could not resume microphone capture") }
+                    }
+                } else {
+                    stopSelf(startId)
+                }
             }
             ACTION_UNDERSTAND -> handleUnderstand()
             ACTION_CANCEL_PENDING -> {
@@ -236,9 +258,9 @@ class WakeWordForegroundService : Service() {
                     ListenerStateStore.update { it.copy(lastResponse = message) }
                 }
                 com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.OPEN_CAMERA ->
-                    startActivity(Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    launchExternalActivity(Intent(android.provider.MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA))
                 com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.OPEN_SETTINGS ->
-                    startActivity(Intent(android.provider.Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    launchExternalActivity(Intent(android.provider.Settings.ACTION_SETTINGS))
                 com.example.voiceassistant.engine.TriggerConfigRepository.DeviceAction.MEDIA_PLAY_PAUSE -> {
                     val audio = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                     val down = android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
@@ -252,10 +274,36 @@ class WakeWordForegroundService : Service() {
         }
     }
 
-    private fun launchInstalledApp(packageName: String?) {
+    private suspend fun launchInstalledApp(packageName: String?) {
         val launch = packageName?.let(packageManager::getLaunchIntentForPackage)
-        if (launch == null) ListenerStateStore.setError("Selected app is no longer installed")
-        else startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        if (launch == null) {
+            ListenerStateStore.setError("Selected app is no longer installed")
+            return
+        }
+        try {
+            launchExternalActivity(launch)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            ListenerStateStore.setError(error.message ?: "Could not launch selected app")
+        }
+    }
+
+    private suspend fun launchExternalActivity(intent: Intent) {
+        val pauseCapture = listening
+        try {
+            if (pauseCapture) {
+                audioCapture.pauseCapture(CapturePauseReason.EXTERNAL_APP)
+                ListenerStateStore.update {
+                    it.copy(status = "External app active · microphone released", audioLevelDb = -60f)
+                }
+                updateNotification("Microphone released to the other app · return to resume listening")
+            }
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (error: Exception) {
+            if (pauseCapture) runCatching { audioCapture.resumeCapture(CapturePauseReason.EXTERNAL_APP) }
+            throw error
+        }
     }
 
     private suspend fun handoffToDeviceAssistant() {
@@ -291,12 +339,23 @@ class WakeWordForegroundService : Service() {
         commandJob = scope.launch {
             val livePcmAvailable = settings.read().speechInputEngineId != "android-system"
             ListenerStateStore.update {
-                it.copy(isCommandActive = true, status = "JARVIS · capture one 5 s command", error = null)
+                it.copy(
+                    isCommandActive = true,
+                    isCapturingSpeech = true,
+                    liveTranscript = "",
+                    status = "JARVIS · capture one 5 s command",
+                    error = null,
+                )
             }
             if (!livePcmAvailable) runCatching { audioCapture.stop() }
             earcon.playWakeAcknowledgement()
             delay(180L)
             var transcript: String? = null
+            val onPartialTranscript: (String) -> Unit = { partial ->
+                partial.trim().takeIf(String::isNotBlank)?.let { visibleText ->
+                    ListenerStateStore.update { it.copy(liveTranscript = visibleText) }
+                }
+            }
             try {
                 val input = registry.createSpeechInputEngine()
                 speechEngine = input
@@ -304,9 +363,14 @@ class WakeWordForegroundService : Service() {
                     transcript = if (livePcmAvailable) {
                         val marker = audioCapture.currentFrameSequence()
                         val preRoll = audioCapture.preRollSnapshot()
-                        input.captureSingleCommand(5_000L, preRoll, audioCapture.liveFramesAfter(marker))
+                        input.captureSingleCommand(
+                            5_000L,
+                            preRoll,
+                            audioCapture.liveFramesAfter(marker),
+                            onPartialTranscript,
+                        )
                     } else {
-                        input.captureSingleCommand(5_000L)
+                        input.captureSingleCommand(5_000L, onPartialTranscript)
                     }
                 } finally {
                     // No recognizer remains resident while a response/model is running or when idle.
@@ -314,7 +378,11 @@ class WakeWordForegroundService : Service() {
                     speechEngine = null
                 }
                 ListenerStateStore.update {
-                    it.copy(lastTranscript = transcript ?: "No speech detected")
+                    it.copy(
+                        isCapturingSpeech = false,
+                        lastTranscript = transcript ?: "No speech detected",
+                        liveTranscript = transcript ?: it.liveTranscript,
+                    )
                 }
                 if (transcript.isNullOrBlank()) {
                     ListenerStateStore.update { it.copy(lastResponse = "No command heard. Try again.") }
@@ -329,6 +397,7 @@ class WakeWordForegroundService : Service() {
                             error = if (result.error) result.text else null,
                         )
                     }
+                    if (result.shouldSpeak) coordinator.speakResponse(result.text)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -345,10 +414,29 @@ class WakeWordForegroundService : Service() {
                     if (listening) {
                         if (!livePcmAvailable) runCatching { audioCapture.start() }
                         ListenerStateStore.update {
-                            it.copy(isCommandActive = false, status = "Far-field listening · KWS only")
+                            it.copy(
+                                isCommandActive = false,
+                                isCapturingSpeech = false,
+                                lastTranscript = if (transcript == null && it.liveTranscript.isNotBlank()) {
+                                    it.liveTranscript
+                                } else {
+                                    it.lastTranscript
+                                },
+                                status = "Far-field listening · KWS only",
+                            )
                         }
                     } else {
-                        ListenerStateStore.update { it.copy(isCommandActive = false) }
+                        ListenerStateStore.update {
+                            it.copy(
+                                isCommandActive = false,
+                                isCapturingSpeech = false,
+                                lastTranscript = if (transcript == null && it.liveTranscript.isNotBlank()) {
+                                    it.liveTranscript
+                                } else {
+                                    it.lastTranscript
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -409,12 +497,14 @@ class WakeWordForegroundService : Service() {
                 wakeEngine?.release()
                 wakeEngine = null
                 runCatching { audioCapture.stop() }
+                JarvisRuntime.get(this@WakeWordForegroundService).executionCoordinator.stopActivePlayback()
                 earcon.stop()
                 ListenerStateStore.update {
                     it.copy(
                         isRunning = false,
                         isStarting = false,
                         isCommandActive = false,
+                        isCapturingSpeech = false,
                         status = "Listener stopped",
                         audioLevelDb = -60f,
                     )
@@ -474,6 +564,8 @@ class WakeWordForegroundService : Service() {
 
     override fun onDestroy() {
         listening = false
+        JarvisRuntime.get(this).executionCoordinator.stopActivePlayback()
+        JarvisRuntime.get(this).setSpeechMicrophoneGate(null)
         wakeEngine?.release()
         speechEngine?.release()
         earcon.stop()
@@ -490,6 +582,7 @@ class WakeWordForegroundService : Service() {
         const val ACTION_UPDATE_THRESHOLD = "com.example.voiceassistant.wake.THRESHOLD"
         const val ACTION_RELOAD_KEYWORDS = "com.example.voiceassistant.wake.RELOAD_KEYWORDS"
         const val ACTION_RECONFIGURE = "com.example.voiceassistant.wake.RECONFIGURE"
+        const val ACTION_RESUME_AFTER_EXTERNAL_APP = "com.example.voiceassistant.wake.RESUME_AFTER_EXTERNAL_APP"
         const val ACTION_UNDERSTAND = "com.example.voiceassistant.wake.UNDERSTAND"
         const val ACTION_CANCEL_PENDING = "com.example.voiceassistant.wake.CANCEL_PENDING"
         const val EXTRA_THRESHOLD = "keywordsThreshold"
