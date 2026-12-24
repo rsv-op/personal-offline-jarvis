@@ -4,11 +4,12 @@ import android.animation.ValueAnimator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import com.example.voiceassistant.engine.EngineSelection
 import com.example.voiceassistant.engine.ListenerUiState
 import java.io.File
@@ -84,8 +85,9 @@ class VoicePageWaveformTest {
             }
         }
 
+        composeTestRule.onNodeWithTag("VoicePageList")
+            .performScrollToNode(hasText("Test Text-to-Speech"))
         composeTestRule.onNodeWithText("Test Text-to-Speech")
-            .performScrollTo()
             .assertIsDisplayed()
             .performClick()
         assertEquals(1, testTtsCount)
@@ -116,11 +118,11 @@ class VoicePageWaveformTest {
             }
         }
 
-        composeTestRule.onNodeWithText("LIVE TRANSCRIPT")
-            .performScrollTo()
-            .assertIsDisplayed()
-        composeTestRule.onNodeWithText("turn the light on")
-            .performScrollTo()
-            .assertIsDisplayed()
+        composeTestRule.onNodeWithTag("VoicePageList")
+            .performScrollToNode(hasText("LIVE TRANSCRIPT"))
+        composeTestRule.onNodeWithText("LIVE TRANSCRIPT").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("VoicePageList")
+            .performScrollToNode(hasText("turn the light on"))
+        composeTestRule.onNodeWithText("turn the light on").assertIsDisplayed()
     }
 }
