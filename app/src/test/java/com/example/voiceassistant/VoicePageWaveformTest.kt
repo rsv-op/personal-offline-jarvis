@@ -8,6 +8,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import com.example.voiceassistant.engine.EngineSelection
 import com.example.voiceassistant.engine.ListenerUiState
 import java.io.File
@@ -83,7 +84,10 @@ class VoicePageWaveformTest {
             }
         }
 
-        composeTestRule.onNodeWithText("Test Text-to-Speech").assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithText("Test Text-to-Speech")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
         assertEquals(1, testTtsCount)
     }
 
@@ -112,7 +116,11 @@ class VoicePageWaveformTest {
             }
         }
 
-        composeTestRule.onNodeWithText("Live transcript").assertIsDisplayed()
-        composeTestRule.onNodeWithText("turn the light on").assertIsDisplayed()
+        composeTestRule.onNodeWithText("LIVE TRANSCRIPT")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeTestRule.onNodeWithText("turn the light on")
+            .performScrollTo()
+            .assertIsDisplayed()
     }
 }

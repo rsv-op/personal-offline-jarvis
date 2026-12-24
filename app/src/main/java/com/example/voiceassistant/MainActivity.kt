@@ -487,7 +487,8 @@ internal fun VoicePage(
             )
             Spacer(Modifier.height(12.dp))
             StatusCard(listener)
-            Spacer(Modifier.height(10.dp))
+        }
+        item {
             ReadoutCard(
                 title = if (listener.isCapturingSpeech) "Live transcript" else "Last transcript",
                 text = if (listener.isCapturingSpeech) {
@@ -496,12 +497,15 @@ internal fun VoicePage(
                     listener.lastTranscript
                 },
             )
+        }
+        item {
             Text(
                 "Live partial words need Android on-device STT or a streaming Sherpa Zipformer; Whisper.cpp .bin and non-streaming Sherpa models show the final text after capture.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall,
             )
-            Spacer(Modifier.height(12.dp))
+        }
+        item {
             Button(onClick = onToggleListener, modifier = Modifier.fillMaxWidth(), enabled = !listener.isStarting) {
                 Text(if (listener.isRunning) "Stop Far-Field Listener" else "Start Far-Field Listener")
             }
